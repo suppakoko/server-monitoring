@@ -1,0 +1,59 @@
+# srvmon web server and collector. Runs as the unprivileged user "srvmon".
+# Valid on systemd 219 (CentOS 7) and later; older versions warn about and ignore
+# the directives they do not know.
+[Unit]
+Description=srvmon web monitor
+Documentation=file:///opt/srvmon/README.md
+After=network-online.target srvmon-helper.service
+Wants=network-online.target srvmon-helper.service
+
+[Service]
+Type=simple
+User=srvmon
+Group=srvmon
+WorkingDirectory=/opt/srvmon
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONUTF8=1 PYTHONIOENCODING=utf-8 TMPDIR=/var/lib/srvmon
+ExecStart=/usr/bin/python3 -s -m srvmon web --config /etc/srvmon/srvmon.conf
+# "always": a clean exit (for example a stray SIGTERM) must not leave it down unnoticed.
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+UMask=0077
+LimitNOFILE=8192
+# A runaway must hurt this service, not the main node. (Ignored before systemd 231.)
+MemoryMax=2G
+TasksMax=512
+
+# A port below 1024 needs one capability: install.sh writes it to
+# /etc/systemd/system/srvmon.service.d/port.conf when the conf asks for such a port.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+
+# "full" is for systemd < 232, which ignores the unknown value "strict".
+ProtectSystem=full
+ProtectSystem=strict
+# The only writable place, so TMPDIR points there as well.
+ReadWritePaths=/var/lib/srvmon
+
+# This unit also reads the main node's own figures, so some usual directives are absent or weaker:
+#  ProtectHome=read-only, not yes: "yes" covers /home and its disk usage disappears.
+#  no PrivateTmp: it adds mounts over /tmp. With "strict" /tmp is read-only here anyway.
+#  no PrivateDevices: it hides /dev/nvidia*.
+#  no ProtectProc/ProcSubset: they hide other users' processes and /proc/mdstat.
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# No SystemCallFilter=@group: systemd 219 does not know groups and would block nearly every call.
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

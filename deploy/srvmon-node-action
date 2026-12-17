@@ -1,0 +1,78 @@
+#!/bin/sh
+# srvmon-node-action: the only command the monitoring account may run through sudo.
+# Install root:root 0755 as /usr/local/sbin/srvmon-node-action.
+#
+#   srvmon-node-action shutdown | reboot
+#   srvmon-node-action kill PID STARTTICKS TERM|KILL
+#
+# Every argument is checked. "srvmon: accepted" on stdout tells the main node that the request
+# was really taken, even if the connection drops straight afterwards.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+export PATH LC_ALL
+unset IFS ENV BASH_ENV CDPATH
+set -f
+set -u
+umask 077
+
+die() {
+    echo "srvmon: $1" >&2
+    exit "${2:-1}"
+}
+
+is_number() {       # 1-19 digits, no leading zero
+    case "$1" in
+        ''|0*|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 19 ]
+}
+
+note() {
+    logger -t srvmon-node-action -- "$1 (by ${SUDO_USER:-root})" 2>/dev/null || :
+}
+
+power() {           # $1 = shutdown|reboot, $2 = systemctl verb, $3 = shutdown(8) flag
+    note "$1 requested"
+    # A short delay lets this ssh call return cleanly before the network goes away.
+    if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemd-run --on-active=2 --timer-property=AccuracySec=100ms \
+            "$(command -v systemctl)" "$2" >/dev/null 2>&1 && { echo "srvmon: accepted $1"; exit 0; }
+    fi
+    command -v shutdown >/dev/null 2>&1 || die "neither systemd-run nor shutdown works here" 5
+    ( trap '' HUP; sleep 2; exec shutdown "$3" now ) </dev/null >/dev/null 2>&1 &
+    echo "srvmon: accepted $1"
+    exit 0
+}
+
+[ "$(id -u)" = 0 ] || die "must run as root (sudo rule missing?)" 3
+[ $# -ge 1 ] || die "usage: shutdown | reboot | kill PID STARTTICKS TERM|KILL" 2
+
+case "$1" in
+    shutdown)
+        [ $# -eq 1 ] || die "shutdown takes no arguments" 2
+        power shutdown poweroff -h
+        ;;
+    reboot)
+        [ $# -eq 1 ] || die "reboot takes no arguments" 2
+        power reboot reboot -r
+        ;;
+    kill)
+        [ $# -eq 4 ] || die "kill needs PID STARTTICKS TERM|KILL" 2
+        pid=$2 start=$3 sig=$4
+        is_number "$pid" && [ "${#pid}" -le 10 ] || die "invalid PID" 2
+        is_number "$start" || die "invalid start time" 2
+        case "$sig" in TERM|KILL) ;; *) die "signal must be TERM or KILL" 2 ;; esac
+        [ "$pid" -gt 1 ] && [ "$pid" -ne $$ ] || die "this process is protected" 2
+        stat=$(cat "/proc/$pid/stat" 2>/dev/null) || die "process $pid no longer exists" 4
+        # The command name may hold spaces and ")": fields start after the last ") ".
+        set -- ${stat##*) }
+        [ $# -ge 20 ] || die "process $pid no longer exists" 4
+        [ "${20}" = "$start" ] || die "PID $pid now belongs to another process; nothing was killed" 4
+        kill -s "$sig" "$pid" 2>/dev/null || die "cannot signal process $pid" 5
+        note "SIG$sig sent to process $pid"
+        echo "srvmon: accepted kill; SIG$sig sent to process $pid"
+        ;;
+    *)
+        die "unknown action" 2
+        ;;
+esac

@@ -1,0 +1,6 @@
+#%PAM-1.0
+# srvmon on Ubuntu, Debian: same rules as other logins (SSSD/LDAP included).
+@include common-auth
+# Accounts whose shell is not in /etc/shells (e.g. /usr/sbin/nologin) may not log in.
+account    required     pam_shells.so
+@include common-account

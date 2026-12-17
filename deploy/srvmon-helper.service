@@ -1,0 +1,41 @@
+# The only srvmon process that runs as root. It answers on a Unix socket that only the
+# group "srvmon" can open: checks passwords through PAM, and stops processes or (if allowed
+# in the conf) shuts down this main node.
+[Unit]
+Description=srvmon privileged helper (PAM, main-node actions)
+Documentation=file:///opt/srvmon/README.md
+After=nss-user-lookup.target
+Before=srvmon.service
+
+[Service]
+Type=simple
+User=root
+Group=srvmon
+RuntimeDirectory=srvmon
+RuntimeDirectoryMode=0750
+WorkingDirectory=/opt/srvmon
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONUTF8=1 PYTHONIOENCODING=utf-8
+ExecStart=/usr/bin/python3 -s -m srvmon helper --config /etc/srvmon/srvmon.conf
+# "always": a clean exit (for example a stray SIGTERM) must not leave it down unnoticed.
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+UMask=0077
+
+# What PAM modules need (read /etc/shadow, faillock files, audit, change user), CAP_KILL for
+# stopping processes. Shutdown needs none: systemd does it when root asks.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE CAP_KILL
+# Not "strict": pam_faillock and similar modules write below /run and /var.
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

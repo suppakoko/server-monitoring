@@ -1,0 +1,359 @@
+#!/usr/bin/python3 -Es
+"""srvmonctl: manage the sub nodes and services of srvmon on the main node."""
+import argparse
+import fcntl
+import getpass
+import os
+import pwd
+import re
+import subprocess
+import sys
+import tempfile
+
+APP = os.environ.get("SRVMON_APP", "/opt/srvmon")
+CONF = os.environ.get("SRVMON_CONF", "/etc/srvmon/srvmon.conf")
+BUNDLE = os.path.join(APP, "node-setup.sh")
+SELF = "/usr/local/bin/srvmonctl"
+KEY_RE = re.compile(r"^[a-z0-9-]+ [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$")
+
+sys.path.insert(0, APP)
+sys.dont_write_bytecode = True
+try:
+    from srvmon import config
+except ImportError:
+    sys.exit("ERROR: srvmon is not installed in %s" % APP)
+
+
+class Failure(Exception):
+    pass
+
+
+def load(path=CONF):
+    try:
+        return config.load(path)
+    except config.ConfigError as e:
+        raise Failure(str(e))
+
+
+def need_root():
+    if os.geteuid() != 0:
+        raise Failure("this needs root: sudo %s %s" % (SELF, " ".join(sys.argv[1:2])))
+
+
+def as_service(cfg, argv, **kw):
+    """Run argv as the service user. The data folder belongs to that user, so root never writes there.
+
+    The child gets its own session and no terminal: with root's terminal at hand, anything running as
+    the service user could type commands into root's shell (TIOCSTI)."""
+    if "input" not in kw:
+        kw["stdin"] = subprocess.DEVNULL
+    try:
+        pw = pwd.getpwnam(cfg.service_user)
+    except KeyError:
+        raise Failure("the user %s does not exist; run install.sh first" % cfg.service_user)
+
+    def drop():
+        if os.geteuid() == 0:
+            os.initgroups(pw.pw_name, pw.pw_gid)
+            os.setgid(pw.pw_gid)
+            os.setuid(pw.pw_uid)
+        os.umask(0o077)
+
+    return subprocess.run(argv, preexec_fn=drop, start_new_session=True, cwd="/", env={"PATH": "/usr/bin:/bin", "HOME": cfg.data_dir},
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, **kw)
+
+
+def public_key(cfg):
+    r = as_service(cfg, ["cat", os.path.join(cfg.data_dir, ".ssh", "id_ed25519.pub")])
+    key = r.stdout.strip()
+    if r.returncode or not KEY_RE.match(key):
+        raise Failure("no usable public key: %s" % (r.stderr.strip() or "unexpected file content"))
+    return key
+
+
+# ---------------------------------------------------------------- configuration file
+
+class ConfLock(object):
+    """Two srvmonctl at once must not lose each other's change."""
+
+    def __enter__(self):
+        self.fd = os.open(os.path.dirname(CONF), os.O_RDONLY)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+
+
+def read_conf():
+    with open(CONF, encoding="utf-8") as f:
+        return f.read()
+
+
+def write_conf(text):
+    """Check the new text, then replace the file in one step, keeping owner and mode."""
+    st = os.stat(CONF)
+    fd, tmp = tempfile.mkstemp(prefix=".srvmon.conf.", dir=os.path.dirname(CONF))
+    try:
+        os.fchown(fd, st.st_uid, st.st_gid)
+        os.fchmod(fd, st.st_mode & 0o7777)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        load(tmp)
+        os.rename(tmp, CONF)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def without_node(text, name):
+    """text without the section [node:NAME]; comments just above the next section stay."""
+    lines = text.splitlines(True)
+    out, held, inside = [], [], False
+    for line in lines:
+        header = re.match(r"\[(.+)\]", line)
+        if header:
+            if inside:
+                out.extend(held)
+            held = []
+            inside = header.group(1).startswith("node:") and header.group(1)[5:].strip() == name
+        if not inside:
+            out.append(line)
+        elif not line.strip() or line.lstrip()[0] in "#;":
+            held.append(line)
+        else:
+            held = []
+    return "".join(out)
+
+
+# ---------------------------------------------------------------- commands
+
+def write_bundle(cfg, path):
+    """prepare-node.sh + public key + srvmon-node-action in one file, always made from the installed copies."""
+    with open(os.path.join(APP, "deploy", "prepare-node.sh"), encoding="utf-8") as f:
+        script = f.read()
+    with open(os.path.join(APP, "deploy", "srvmon-node-action"), encoding="utf-8") as f:
+        action = f.read()
+    end = "SRVMON_NODE_ACTION_END"
+    marker = "#@@BUNDLE@@\n"
+    if script.count(marker) != 1 or end in action or not action.endswith("\n"):
+        raise Failure("the files in %s/deploy are damaged; run install.sh again" % APP)
+    text = script.replace(marker, "PUBKEY='%s'\nembedded_action() { cat <<'%s'\n%s%s\n}\n"
+                          % (public_key(cfg), end, action, end))
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".node-setup.", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.rename(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def cmd_bundle(args):
+    need_root()
+    path = args.file or BUNDLE
+    write_bundle(load(), path)
+    print("wrote %s (run it as root on each sub node)" % path)
+
+
+def scan_host_key(cfg, address, port):
+    """-> (known_hosts lines, fingerprints) read from the network, not yet trusted."""
+    r = as_service(cfg, ["ssh-keyscan", "-T", "8", "-p", str(port), "-t", "ed25519,ecdsa,rsa", address])
+    lines = [l for l in r.stdout.splitlines() if l and not l.startswith("#")]
+    if not lines:
+        raise Failure("no SSH answer from %s port %d. Is the node on, is the address right, does its firewall "
+                      "allow SSH?%s" % (address, port, "\n" + r.stderr.strip() if r.stderr.strip() else ""))
+    text = "\n".join(sorted(lines)) + "\n"
+    r = as_service(cfg, ["ssh-keygen", "-l", "-f", "-"], input=text)
+    if r.returncode or not r.stdout.strip():
+        raise Failure("cannot read the host key of %s: %s" % (address, r.stderr.strip()))
+    return text, r.stdout.strip().splitlines()
+
+
+def known_hosts_name(address, port):
+    return address if port == 22 else "[%s]:%d" % (address, port)
+
+
+def forget_host_key(cfg, address, port):
+    path = os.path.join(cfg.data_dir, ".ssh", "known_hosts")
+    as_service(cfg, ["sh", "-c", '[ ! -f "$1" ] || ssh-keygen -R "$2" -f "$1"; rm -f "$1.old"', "sh", path,
+                     known_hosts_name(address, port)])
+
+
+def trust_host_key(cfg, address, port, text):
+    forget_host_key(cfg, address, port)
+    r = as_service(cfg, ["sh", "-c", 'cat >> "$1"', "sh", os.path.join(cfg.data_dir, ".ssh", "known_hosts")],
+                   input=text)
+    if r.returncode:
+        raise Failure("cannot save the host key: %s" % r.stderr.strip())
+
+
+def bmc_password(args):
+    if not args.bmc_user:
+        return ""
+    if sys.stdin.isatty():
+        return getpass.getpass("BMC (IPMI) password for %s: " % args.bmc_user)
+    return sys.stdin.readline().rstrip("\r\n")
+
+
+def cmd_add_node(args):
+    need_root()
+    cfg = load()
+    if cfg.node(args.name):
+        raise Failure("%s is already in %s" % (args.name, CONF))
+    if bool(args.bmc_address) != bool(args.bmc_user):
+        raise Failure("--bmc-address and --bmc-user belong together")
+    values = [("address", args.address), ("label", args.label), ("group", args.group),
+              ("ssh_port", args.ssh_port if args.ssh_port != 22 else None), ("mac", args.mac),
+              ("wol_broadcast", args.wol_broadcast), ("bmc_address", args.bmc_address),
+              ("bmc_user", args.bmc_user), ("bmc_password", bmc_password(args)),
+              ("bmc_interface", args.bmc_interface)]
+    section = "\n[node:%s]\n" % args.name
+    for key, value in values:
+        if value is None or value == "":
+            continue
+        value = str(value)
+        if value != value.strip() or any(ord(c) < 32 for c in value):
+            raise Failure("%s: spaces at the ends and control characters are not possible" % key)
+        section += "%s = %s\n" % (key, value)
+    # Check the values before the network is touched.
+    if not config.ADDR_RE.match(args.address) or not config.NAME_RE.match(args.name):
+        raise Failure("invalid node name or address")
+    if not 1 <= args.ssh_port <= 65535:
+        raise Failure("--ssh-port is out of range")
+
+    keys, prints = scan_host_key(cfg, args.address, args.ssh_port)
+    print("The machine at %s port %d identifies itself with:" % (args.address, args.ssh_port))
+    for line in prints:
+        print("    " + line)
+    print("Make sure it is really your node. On the node, this prints the same values:")
+    print("    for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $k; done")
+    if not args.yes:
+        sys.stdout.write("Are they the same? Type yes to add the node: ")
+        sys.stdout.flush()
+        if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            raise Failure("not added; nothing was changed")
+
+    with ConfLock():
+        write_conf(read_conf().rstrip("\n") + "\n" + section)
+    trust_host_key(cfg, args.address, args.ssh_port, keys)
+    write_bundle(cfg, BUNDLE)
+    print("Added %s to %s." % (args.name, CONF))
+    if not args.no_restart:
+        restart()
+    scp_port = "" if args.ssh_port == 22 else "-P %d " % args.ssh_port
+    ssh_port = "" if args.ssh_port == 22 else "-p %d " % args.ssh_port
+    print("\nIf the node is not prepared yet, run these two commands here (your own account must have sudo there):")
+    print("    scp %s%s %s:node-setup.sh" % (scp_port, BUNDLE, args.address))
+    print("    ssh -t %s%s sudo sh ./node-setup.sh" % (ssh_port, args.address))
+    print("Add --monitor-only at the end if srvmon must not be able to shut it down.")
+
+
+def cmd_remove_node(args):
+    need_root()
+    cfg = load()
+    node = cfg.node(args.name)
+    if node is None or node.role == "main":
+        raise Failure("there is no sub node %s in %s" % (args.name, CONF))
+    with ConfLock():
+        write_conf(without_node(read_conf(), args.name))
+    if not any(n is not node and (n.address, n.ssh_port) == (node.address, node.ssh_port) for n in cfg.nodes):
+        forget_host_key(cfg, node.address, node.ssh_port)
+    print("Removed %s from %s." % (args.name, CONF))
+    if not args.no_restart:
+        restart()
+    print("To take srvmon's access away on that node, run there:  sudo sh ./node-setup.sh --remove")
+
+
+def cmd_list(args):
+    rows = [("NAME", "ADDRESS", "PORT", "GROUP", "WAKE-ON-LAN", "IPMI", "LABEL")]
+    for n in load().nodes:
+        if n.role == "main":
+            rows.append((n.name, "(main node)", "-", n.group or "-", "-", "-", n.label))
+        else:
+            rows.append((n.name, n.address, str(n.ssh_port), n.group or "-", "yes" if n.mac else "-",
+                         n.bmc_address or "-", n.label))
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+
+
+def restart():
+    r = subprocess.run(["systemctl", "restart", "srvmon-helper.service", "srvmon.service"])
+    if r.returncode:
+        raise Failure("the services did not restart; see: journalctl -u srvmon -u srvmon-helper -n 50")
+    print("Services restarted (open web sessions must log in again).")
+
+
+def cmd_restart(args):
+    need_root()
+    load()  # a broken conf must not take a running monitor down
+    restart()
+
+
+def cmd_check(args):
+    need_root()     # it reads the files as root, then drops to the service user by itself
+    os.chdir(APP)
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    os.execv("/usr/bin/python3", ["python3", "-s", "-m", "srvmon", "check", "--config", CONF])
+
+
+def cmd_pubkey(args):
+    need_root()
+    print(public_key(load()))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="srvmonctl", description="Manage srvmon on the main node.")
+    sub = p.add_subparsers(dest="command", metavar="COMMAND")
+
+    a = sub.add_parser("add-node", help="add a sub node")
+    a.add_argument("name", metavar="NAME", help="name shown on the page, e.g. n01")
+    a.add_argument("address", metavar="ADDRESS", help="IP address or host name")
+    a.add_argument("--ssh-port", type=int, default=22)
+    a.add_argument("--group", help="free text to group nodes on the page")
+    a.add_argument("--label", help="longer name shown on the page")
+    a.add_argument("--mac", help="network card address, for switching on with Wake-on-LAN")
+    a.add_argument("--wol-broadcast", metavar="IP", help="broadcast address of the node's network")
+    a.add_argument("--bmc-address", metavar="IP", help="address of the management port (IPMI, iDRAC, iLO ...)")
+    a.add_argument("--bmc-user", metavar="USER", help="the password is asked for, or read from standard input")
+    a.add_argument("--bmc-interface", choices=("lanplus", "lan"))
+    a.add_argument("--yes", action="store_true",
+                   help="trust the host key without asking (only on a network you fully control)")
+    a.add_argument("--no-restart", action="store_true")
+    a.set_defaults(func=cmd_add_node)
+
+    a = sub.add_parser("remove-node", help="remove a sub node")
+    a.add_argument("name", metavar="NAME")
+    a.add_argument("--no-restart", action="store_true")
+    a.set_defaults(func=cmd_remove_node)
+
+    sub.add_parser("list", help="show all nodes").set_defaults(func=cmd_list)
+    sub.add_parser("check", help="check the configuration and the installation").set_defaults(func=cmd_check)
+    sub.add_parser("restart", help="restart the services after a change").set_defaults(func=cmd_restart)
+    sub.add_parser("pubkey", help="print the public key for the sub nodes").set_defaults(func=cmd_pubkey)
+    a = sub.add_parser("bundle", help="write the script that prepares a sub node")
+    a.add_argument("file", nargs="?", metavar="FILE", help="default: %s" % BUNDLE)
+    a.set_defaults(func=cmd_bundle)
+
+    args = p.parse_args()
+    if not args.command:
+        p.print_help()
+        return 2
+    try:
+        args.func(args)
+    except (Failure, OSError) as e:
+        print("ERROR: %s" % e, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nstopped", file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

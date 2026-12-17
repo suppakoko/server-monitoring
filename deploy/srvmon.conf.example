@@ -1,0 +1,60 @@
+# srvmon configuration (/etc/srvmon/srvmon.conf)
+# After a change:  /usr/local/bin/srvmonctl check && /usr/local/bin/srvmonctl restart
+# Comments must be on their own line. Commented-out values show the defaults.
+
+[server]
+# Name shown on the login page
+site = Server Monitor
+listen = 0.0.0.0
+# After changing to a port below 1024 (such as 443) run install.sh again: it needs an extra permission.
+port = 8443
+#tls_cert = /etc/srvmon/tls/cert.pem
+#tls_key = /etc/srvmon/tls/key.pem
+
+[auth]
+# Linux groups whose members may log in. Empty = every Linux account of this main node.
+allow_groups =
+# Members may also use power control and stop processes.
+admin_groups = wheel sudo
+allow_root = no
+#session_minutes = 60
+#max_failures = 5
+#lockout_minutes = 10
+
+[monitor]
+# Seconds between two readings
+#interval = 10
+#ssh_timeout = 8
+#retention_days = 90
+# Warning limits: percent, and degrees C for warn_temp
+#warn_cpu = 95
+#warn_mem = 95
+#warn_disk = 85
+#crit_disk = 95
+#warn_temp = 85
+
+[power]
+# Allow shutdown and reboot of this main node from the web page. Off by default:
+# once it is off, the web page is gone too and cannot switch it on again.
+allow_main_power = no
+
+[main]
+# Name of this main node. Default: its host name.
+#name = main
+#label = Main node
+#group = main
+
+# One section per sub node. "srvmonctl add-node" writes these for you.
+#[node:n01]
+#address = 192.0.2.11
+#label = Compute 01
+#group = compute
+#ssh_port = 22
+# For switching on over the network (Wake-on-LAN)
+#mac = 00:11:22:33:44:55
+#wol_broadcast = 192.0.2.255
+# For IPMI (iDRAC, iLO, XCC, Supermicro BMC ...)
+#bmc_address = 192.0.2.111
+#bmc_user = admin
+#bmc_password = secret
+#bmc_interface = lanplus
