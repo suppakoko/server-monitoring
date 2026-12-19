@@ -27,7 +27,7 @@ Every path is overridable in the conf (see `srvmon/config.py`) so tests run unpr
 - `collect.sh`: POSIX sh, read-only, < 2 s, prints the sections below. Runs locally and through `ssh node sh -s`.
 - `parser.py`: `parse(text) -> raw dict`; `derive(prev_raw, cur_raw) -> metrics dict` (rates from counter deltas).
 - `collector.py`: `Collector(cfg, history=None)` (web passes its one `History`, and closes it after `.stop()`): `.start()`, `.stop()`, `.snapshot() -> list[Node JSON]`, `.processes(name) -> list`, `.refresh(name)`.
-- `history.py`: `History(path, retention_days)`: `.add(t, name, metrics)`, `.series(name, range)`, `.report(range)` (node list only), `.users(range)`, `.close()` (flushes the last minute). Raw samples downsampled to 1 minute on write.
+- `history.py`: `History(path, retention_days)`: `.add(t, name, metrics)`, `.series(name, range)`, `.report(range)` (node list only), `.users(range)`, `.first()` (oldest minute or None), `.close()` (flushes the last minute). Raw samples downsampled to 1 minute on write.
 - `jobs.py`: `list_jobs(cfg) -> {"scheduler": "slurm"|"pbs"|null, "jobs": [...], "error": str|null}` (15 s cache; a missing scheduler is not an error).
 - `remote.py`: `ssh_argv(cfg, node) -> list`, `run(cfg, node, remote_cmd, input=None, timeout=15) -> (rc, out, err)`. BatchMode, ConnectTimeout, StrictHostKeyChecking=yes, ControlMaster, never a shell on the main side. Shared by collector and power.
 - `power.py`: `capabilities(cfg, node) -> {action: bool}`, `execute(cfg, node, action) -> (ok, message)`, `status(cfg, node) -> (state, message)`.
@@ -58,15 +58,20 @@ Cookie `srvmon_session`: HttpOnly; Secure; SameSite=Strict. Idle timeout from co
 signed in, up to a hard limit of 12 hours. Behind a reverse proxy all users count as one address for login throttling.
 
 - `POST /api/login {username,password}` -> `{user, admin, csrf}`; 401 `bad_credentials` (same for unknown user, wrong password, not allowed); 429 `locked`
-- `POST /api/logout` · `GET /api/me` -> `{user, admin, csrf, site, version}`
+- `POST /api/logout` · `GET /api/me` -> `{user, admin, csrf, site, version, contact, main_name, main_address}`.
+  `contact`: `[server] contact`, "" if unset. `main_address`: `[main] address` unless it is loopback (the default), else the host the
+  browser used (Host header without port and IPv6 brackets; through a tunnel this can be `localhost`), else "". None of them without a session.
 - `GET /api/nodes` -> `{time, interval, nodes:[Node]}`
-- `GET /api/nodes/NAME/processes` -> `{time, processes:[{pid,user,start,cpu,mem,rss,state,comm}]}` cpu in % of one core, mem in %
+- `GET /api/nodes/NAME/processes` -> `{time, processes:[{pid,user,system,start,cpu,mem,rss,state,comm}]}` cpu in % of one core, mem in %;
+  `system` = the account belongs to the system or a service (uid below 1000, nobody, or no name), not to a person
 - `POST /api/nodes/NAME/kill {pid,start,signal}` admin -> `{ok, message}`, HTTP 200 even when the node refuses
 - `POST /api/power {action, nodes:[NAME], password}` admin; `password` is re-verified with PAM for the logged-in user (401 `bad_password`)
   -> `{results:[{node, ok, message}]}`. Actions: `status on shutdown reboot off reset`. `status` needs no password.
   Any request including the main node also needs `confirm` equal to the main node's name (400 `confirm_required`).
 - `GET /api/history?node=NAME&range=1h|24h|7d|30d` -> `{points:[{t,cpu,mem,rx,tx,gpu,temp}]}` (<= 720 points)
-- `GET /api/report?range=` -> `{nodes:[{node,cpu_avg,cpu_max,mem_avg,mem_max,rx_bytes,tx_bytes,up_pct,samples}], users:[{user,core_hours}]}`
+- `GET /api/report?range=1h|24h|7d|30d|this_month|last_month` -> `{from, to, nodes:[{node,cpu_avg,cpu_max,mem_avg,mem_max,rx_bytes,tx_bytes,up_pct,samples}], users:[{user,core_hours}]}`.
+  Epochs; `to` is not included. Months follow the server's local time, daylight saving included. If history starts after `from`
+  (at least a minute) the reply also has `data_from`: where it starts, possibly after `to`, or null if nothing is recorded yet.
 - `GET /api/jobs` -> `{scheduler, error, jobs:[{id,name,user,state,queue,nodes,cores,elapsed}]}`
   (`nodes` is the scheduler's own string, e.g. `n[01-02]`; `state` is an uppercase word: RUNNING, PENDING, HELD...)
 - `GET /api/audit` admin -> `{entries:[{time,user,ip,action,target,result}]}` newest first, 200. A power action (not `status`) writes a `requested` line first, then its result

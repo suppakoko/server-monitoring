@@ -1,6 +1,7 @@
 #!/bin/bash
-# End-to-end test in throw-away containers: one main node (systemd) and two sub nodes (sshd).
+# End-to-end test in throw-away containers: one main node (systemd) and three sub nodes (sshd).
 #   tests/e2e/run.sh [rockylinux:9 | almalinux:8 | ubuntu:22.04 ...]      KEEP=1 leaves them running
+#   TRANSCRIPT=1 also prints the screen of every guided add-node run (the source of docs/ADD_SERVER.ko.md)
 # Needs docker >= 28 with cgroup v2. Nothing is installed on the host, no port is published, no container is
 # privileged. Only containers, networks and volumes named srvmon-e2e-<this run> are created and removed.
 set -u
@@ -14,15 +15,15 @@ if [ $# -gt 1 ]; then
 fi
 RUN=srvmon-e2e-$$
 IMAGE=srvmon-e2e-image:$(printf %s "$BASE" | tr -c 'A-Za-z0-9\n' '-')
-MAIN=$RUN-main N1=$RUN-n1 N2=$RUN-n2 NET=$RUN-net VOL=$RUN-home
+MAIN=$RUN-main N1=$RUN-n1 N2=$RUN-n2 N3=$RUN-n3 NET=$RUN-net VOL=$RUN-home
 LOG=$(mktemp)
 CTL=/usr/local/bin/srvmonctl
 
 cleanup() {
     if [ -n "${KEEP:-}" ]; then
-        echo "KEEP set: docker rm -f $MAIN $N1 $N2; docker network rm $NET; docker volume rm $VOL"
+        echo "KEEP set: docker rm -f $MAIN $N1 $N2 $N3; docker network rm $NET; docker volume rm $VOL"
     else
-        docker rm -f "$MAIN" "$N1" "$N2" >/dev/null 2>&1
+        docker rm -f "$MAIN" "$N1" "$N2" "$N3" >/dev/null 2>&1
         docker network rm "$NET" >/dev/null 2>&1
         docker volume rm "$VOL" >/dev/null 2>&1
     fi
@@ -49,6 +50,11 @@ api() {
     docker exec "$MAIN" python3 /root/src/tests/e2e/api.py "$1" 2>&1 | tee -a "$LOG"
     case ${PIPESTATUS[0]} in 0|3) ;; *) bad "phase $1 did not end normally" ;; esac
 }
+guided() { # SCENARIO [VALUE...]; as the admin alice, or as root for as_root
+    local who=alice; [ "$1" != as_root ] || who=root
+    docker exec -u "$who" -e TRANSCRIPT="${TRANSCRIPT:-}" "$MAIN" python3 /opt/guided.py "$@" 2>&1 | tee -a "$LOG"
+    case ${PIPESTATUS[0]} in 0|3) ;; *) bad "guided $1 did not end normally" ;; esac
+}
 step() { printf '\n# %s\n' "$*"; }
 
 step "image for $BASE"
@@ -62,6 +68,7 @@ docker run -d --name "$MAIN" --hostname e2e-main --network "$NET" --cgroupns pri
     -v "$VOL:/home" "$IMAGE" >/dev/null || exit 1
 docker run -d --name "$N1" --hostname n01 --network "$NET" "$IMAGE" /start-node.sh >/dev/null || exit 1
 docker run -d --name "$N2" --hostname n02 --network "$NET" --network-alias n02.e2e "$IMAGE" /start-node.sh >/dev/null || exit 1
+docker run -d --name "$N3" --hostname n03 --network "$NET" --network-alias n03.e2e -e SSHD_PORT=2222 "$IMAGE" /start-node.sh >/dev/null || exit 1
 for _ in $(seq 60); do
     state=$(m systemctl is-system-running 2>/dev/null)
     case $state in running|degraded) break ;; esac
@@ -128,6 +135,7 @@ IP1=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}
 BROADCAST=$(m python3 -c 'import fcntl,socket,struct,os
 s=socket.socket(); name=[i[1] for i in socket.if_nameindex() if i[1]!="lo"][0]
 print(socket.inet_ntoa(fcntl.ioctl(s.fileno(),0x8919,struct.pack("256s",name.encode()))[20:24]))')
+keep() { ms 'cd / && sha256sum /etc/srvmon/srvmon.conf /etc/srvmon/tls/*.pem /var/lib/srvmon/.ssh/id_ed25519 /var/lib/srvmon/.ssh/known_hosts'; }
 sum() { m md5sum /etc/srvmon/srvmon.conf; }
 before=$(sum)
 check "answer no: node is not added" refused ms "echo no | $CTL add-node n01 $IP1"
@@ -212,8 +220,51 @@ sleep 2
 api removed
 check "node-setup.sh --remove" docker exec "$N1" sh /root/node-setup.sh --remove
 check "no trace of it on the node" docker exec "$N1" sh -c '! id srvmon 2>/dev/null && [ ! -e /var/lib/srvmon-node ] && [ ! -e /etc/sudoers.d/srvmon ]'
+
+step "guided add-node on a pseudo-terminal"
+ms "cp /root/src/tests/e2e/guided.py /opt/guided.py; chmod 644 /opt/guided.py"
+# Found first by what add-node runs for the person, not by the service: records who calls ssh.
+ms 'touch /tmp/ssh.calls; chmod 666 /tmp/ssh.calls; cat > /usr/local/bin/ssh && chmod 755 /usr/local/bin/ssh' <<'EOF'
+#!/bin/sh
+echo "$(id -un) $HOME" >> /tmp/ssh.calls
+exec /usr/bin/ssh "$@"
+EOF
+for n in "$N1" "$N3"; do
+    docker exec "$n" sh -c "id bob >/dev/null 2>&1 || useradd -m bob; useradd -m -s /bin/bash alice; usermod -aG $ADMIN alice
+        printf '%s\n' 'alice:Node-pw 1' 'bob:Node-pw 1' | chpasswd"
+done
+check "without a terminal it still needs NAME and ADDRESS" has "needs NAME and ADDRESS" m $CTL add-node
+FP=$(docker exec "$N1" ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | cut -d' ' -f2)
+ms "sed -i 's/^interval = .*/interval = 10/' /etc/srvmon/srvmon.conf"       # the default; applied by the next restart
+before=$(keep)
+guided declined "$IP1" "$IPM" "${IP1%.*}.250" "$FP"
+guided interrupted "$IP1"
+[ "$(keep)" = "$before" ] && ok "conf and known_hosts are unchanged by both" || bad "conf and known_hosts are unchanged by both"
+guided failing "$IP1"
+check "n01 is registered, with its Korean description" ms 'grep -A3 "^\[node:n01\]" /etc/srvmon/srvmon.conf | grep -q "^label = 301호 서버"'
+check "the node itself is untouched" refused docker exec "$N1" id srvmon
+guided as_root
+guided resumed "$IP1"
+guided other_port "$IP1"
+check "n03: port and Wake-on-LAN are in the conf" ms 'grep -A5 "^\[node:n03\]" /etc/srvmon/srvmon.conf | tr "\n" " " | grep -q "ssh_port = 2222 mac = 00:11:22:33:44:66"'
+check "n03: no power rights" docker exec "$N3" sh -c '[ ! -e /etc/sudoers.d/srvmon ]'
+check "only the compared key is trusted" ms '[ "$(grep -c "^\[n03.e2e\]:2222 " /var/lib/srvmon/.ssh/known_hosts)" = 1 ]'
+for n in "$N1" "$N3"; do
+    check "no copied file is left on the node" docker exec "$n" sh -c '! ls -A /home/alice /home/bob /root | grep srvmon-setup'
+done
+check "no temporary folder or ssh of it is left here" ms '! ls -d /tmp/srvmon-add-* 2>/dev/null && ! pgrep -u alice ssh'
+check "ssh to the node ran as alice with her home, never as root" ms '[ "$(sort -u /tmp/ssh.calls)" = "alice /home/alice" ]'
+check "no password in the conf, the data folder or the journal" ms '! grep -rqs "Node-pw" /etc/srvmon /var/lib/srvmon && ! journalctl --no-pager | grep -q "Node-pw"'
+check "Korean list" has "(메인 서버)" docker exec -e LANG=ko_KR.UTF-8 "$MAIN" $CTL list
+api guided
+check "remove-node n01 in Korean, with the way to clean the node" has "node-setup.sh --remove" m $CTL --lang ko remove-node n01
+check "remove-node n03" m $CTL remove-node n03 --lang en
+docker exec "$N1" sh /root/node-setup.sh --remove >/dev/null
+docker exec "$N1" rm -f /root/node-setup.sh
+guided plain "$IP1"
+m $CTL remove-node n01 >/dev/null
+m rm -f /usr/local/bin/ssh
 api lockout
-keep() { ms 'cd / && sha256sum /etc/srvmon/srvmon.conf /etc/srvmon/tls/*.pem /var/lib/srvmon/.ssh/id_ed25519 /var/lib/srvmon/.ssh/known_hosts'; }
 before=$(keep)
 check "upgrade (run install.sh again)" has "keeping the existing /etc/srvmon/srvmon.conf" m /root/src/install.sh --yes
 [ "$(keep)" = "$before" ] && ok "conf, certificate and keys are unchanged" || bad "conf, certificate and keys are unchanged"

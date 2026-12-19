@@ -226,6 +226,13 @@ def phase_main_power():
     check("main node shutdown accepted when the conf allows it", r["ok"] is True, r)
 
 
+def phase_guided():
+    c = signed_in()
+    for name in ("n01", "n03"):
+        n = c.wait(name, lambda n: n["state"] == "up", 60)
+        check("%s, added step by step, is up" % name, n["state"] == "up", n)
+
+
 def phase_lockout():
     codes = [Client().login("bob", "wrong")[0] for _ in range(6)]
     check("6th wrong password in a row: 429", codes == [401] * 5 + [429], codes)

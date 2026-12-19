@@ -5,6 +5,9 @@
 [server]
 # Name shown on the login page
 site = Server Monitor
+# Who to call when a server has trouble: name, phone, e-mail ... One line, at most 200 characters.
+# Everybody who can log in sees it; it is not on the login page.
+#contact =
 listen = 0.0.0.0
 # After changing to a port below 1024 (such as 443) run install.sh again: it needs an extra permission.
 port = 8443

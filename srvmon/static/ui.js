@@ -73,10 +73,10 @@ const num = (v, digits) => (known(v) ? Number(v).toLocaleString('en-US', { minim
 const deg = (v) => (known(v) ? Math.round(v) + '°C' : DASH);
 function bytes(v, suffix) {
   if (!known(v)) return DASH;
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'] /* steps of 1024, as df -h and Windows count */;
   let i = 0;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-  return (i === 0 || v >= 100 ? Math.round(v) : v.toFixed(1)) + ' ' + units[i] + (suffix || '');
+  return (i === 0 || v >= 100 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, '')) + ' ' + units[i] + (suffix || '');
 }
 const rate = (v) => bytes(v, '/s');
 const two = (n) => String(n).padStart(2, '0');
@@ -102,19 +102,38 @@ function duration(sec) {
 }
 
 /* ---- small components ---- */
-const term = (label, tip) => (tip ? h('span', { class: 'term', tabindex: '0', tip }, label) : label);
+/* A visible "?" that explains a word by hover, tap or keyboard. */
+const q = (label, tip) => h('button', { type: 'button', class: 'q', tip, 'aria-label': L(label + ' 설명', 'About ' + label), onclick: (e) => { e.stopPropagation(); showTip(e.currentTarget); } }, '?');
 const level = (v, warn, crit) => (!known(v) ? '' : v >= crit ? ' crit' : v >= warn ? ' warn' : '');
 function meter(v, cls) {
   return h('span', { class: 'meter' + (cls || '') + (known(v) ? '' : ' none'), 'aria-hidden': 'true' }, known(v) && h('i', { style: { width: Math.max(0, Math.min(100, v)) + '%' } }));
 }
-const meterCell = (v, cls) => h('span', { class: 'mcell' }, meter(v, cls), h('b', null, pct(v)));
-const badge = (kind, text, tip) => h('span', { class: 'badge ' + kind, tip }, text);
+const meterCell = (v, cls) => h('span', { class: 'mcell' }, meter(v, cls), h('b', null, pct(v, 0)));
+const badge = (kind, text) => h('span', { class: 'badge ' + kind }, text);
 const empty = (text) => h('p', { class: 'empty' }, text);
 const notice = (kind, ...c) => h('div', { class: 'notice ' + kind, role: kind === 'bad' ? 'alert' : 'status' }, ...c);
+const button = (text, onclick, cls, more) => h('button', Object.assign({ type: 'button', class: cls || null, onclick }, more || {}), text);
+const fold = (key, title, ...body) => h('details', { key: 'fold-' + key, class: 'fold' }, h('summary', null, title), h('div', { class: 'fold-body' }, ...body));
 function segmented(label, options, value, onpick) {
   return h('div', { class: 'seg', role: 'group', 'aria-label': label },
     options.map(([v, text]) => h('button', { type: 'button', key: 'seg-' + v, 'aria-pressed': String(v === value), onclick: () => onpick(v) }, text)));
 }
+/* Copy text; the old way is the fallback for browsers that refuse the clipboard on this address. */
+async function copyText(text, from) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
+    const box = h('textarea', { class: 'sr', 'aria-hidden': 'true' });
+    box.value = text;
+    (from.closest('dialog') || document.body).appendChild(box);
+    box.select();
+    try { ok = document.execCommand('copy'); } catch (e2) { /* refused */ }
+    box.remove(); from.focus();
+  }
+  const word = ok ? L('복사했습니다', 'Copied') : L('복사하지 못했습니다. 글자를 직접 선택해 복사하세요', 'Could not copy. Select the text and copy it by hand');
+  from.dataset.tip = word; tipFor = null; showTip(from); document.getElementById('live').textContent = word;
+  setTimeout(() => { delete from.dataset.tip; hideTip(); }, 2500);
+}
+const copyButton = (text, label) => button(label || L('내용 복사', 'Copy this text'), (e) => copyText(typeof text === 'function' ? text() : text, e.currentTarget));
 
 /* Sortable table. cols: {id, label, tip, num, val(row), cell(row), nosort, cls} */
 const sorts = {};
@@ -136,13 +155,13 @@ function table(id, cols, rows, opts) {
     const on = s && s.col === c.id;
     if (c.nosort) return h('th', { class: c.num ? 'num' : null, scope: 'col', key: 'h-' + c.id }, c.label);
     return h('th', { class: c.num ? 'num' : null, scope: 'col', key: 'h-' + c.id, 'aria-sort': on ? (s.dir > 0 ? 'ascending' : 'descending') : 'none' },
-      h('button', { type: 'button', tip: c.tip, onclick: () => { sorts[id] = { col: c.id, dir: on ? -s.dir : c.num ? -1 : 1 }; render(); } },
-        c.label, h('span', { class: 'arrow', 'aria-hidden': 'true' }, on ? (s.dir > 0 ? '▲' : '▼') : '')));
+      h('button', { type: 'button', class: 'sort', onclick: () => { sorts[id] = { col: c.id, dir: on ? -s.dir : c.num ? -1 : 1 }; render(); } },
+        c.label, h('span', { class: 'arrow', 'aria-hidden': 'true' }, on ? (s.dir > 0 ? '▲' : '▼') : '')), c.tip && q(c.label, c.tip));
   });
-  const el = h('div', { class: 'scroll ' + (opts.cls || ''), key: 'tbl-' + id, tabindex: '0', role: 'region', 'aria-label': opts.label || id },
+  const el = h('div', { class: (opts.wide ? 'scroll ' : 'stack ') + (opts.cls || ''), key: 'tbl-' + id, tabindex: opts.wide ? '0' : null, role: 'region', 'aria-label': opts.label || id },
     h('table', null, h('thead', null, h('tr', null, head)),
       h('tbody', null, rows.map((r, i) => h('tr', { key: opts.key ? 'r-' + opts.key(r) : 'r-' + i, class: opts.rowClass && opts.rowClass(r) },
-        cols.map((c) => h('td', { class: [c.num && 'num', c.cls].filter(Boolean).join(' ') || null }, c.cell ? c.cell(r) : known(r[c.id]) ? r[c.id] : DASH)))))));
+        cols.map((c) => h('td', { 'data-label': c.label || null, class: [c.num && 'num', c.cls].filter(Boolean).join(' ') || null }, c.cell ? c.cell(r) : known(r[c.id]) ? r[c.id] : DASH)))))));
   el.total = total;
   return el;
 }

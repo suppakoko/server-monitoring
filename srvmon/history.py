@@ -1,4 +1,5 @@
 """SQLite history: one row per node and minute, plus core-seconds per user, node and minute."""
+import calendar
 import contextlib
 import os
 import sqlite3
@@ -6,6 +7,7 @@ import threading
 import time
 
 RANGES = {"1h": 3600, "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
+MONTHS = ("this_month", "last_month")           # report() and users() only
 MAX_POINTS = 720
 MINUTE = 60
 GAUGES = ("cpu", "mem", "rx", "tx", "gpu", "temp")
@@ -45,7 +47,33 @@ def _seconds(range_name):
     try:
         return RANGES[range_name]
     except KeyError:
-        raise ValueError("range must be one of: " + ", ".join(sorted(RANGES)))
+        raise ValueError("range must be one of: " + ", ".join(sorted(RANGES) + list(MONTHS)))
+
+
+def _month_start(year, month):
+    """First moment of a month in the server's local time. Searched, not computed: where the clocks
+    change at midnight, 00:00 on the 1st may not exist or may come twice."""
+    guess = calendar.timegm((year, month, 1, 0, 0, 0))
+    low, high = guess - 2 * 86400, guess + 2 * 86400
+    while high - low > 1:
+        middle = (low + high) // 2
+        if time.localtime(middle)[:2] >= (year, month):
+            high = middle
+        else:
+            low = middle
+    return high
+
+
+def span(range_name, now):
+    """(from, to) as epochs; `to` itself is not part of the range."""
+    now = int(now)
+    if range_name not in MONTHS:
+        return now - _seconds(range_name), now
+    year, month = time.localtime(now)[:2]
+    start = _month_start(year, month)
+    if range_name == "this_month":
+        return start, now
+    return _month_start(*((year, month - 1) if month > 1 else (year - 1, 12))), start
 
 
 class _Minute(object):
@@ -201,14 +229,18 @@ class History(object):
             points.append(point)
         return points
 
+    def first(self):
+        """Epoch of the oldest minute on record, or None."""
+        return self._query("SELECT MIN(t) FROM samples", ())[0][0]
+
     def report(self, range="24h", now=None):
-        """One summary per node; averages are over one-minute averages. See also users()."""
+        """`range`: see span(). One summary per node; averages are over one-minute averages. See also users()."""
         now = time.time() if now is None else now
         rows = self._query(
             "SELECT node, AVG({cpu}), MAX({cpu}), AVG({mem}), MAX({mem}), SUM({rx_bytes}), SUM({tx_bytes}),"
-            " 100.0 * SUM(up) / SUM(n), SUM(n) FROM samples WHERE t>=? AND t<=? GROUP BY node ORDER BY node"
+            " 100.0 * SUM(up) / SUM(n), SUM(n) FROM samples WHERE t>=? AND t<? GROUP BY node ORDER BY node"
             .format(**{c: _sql(c) for c in ("cpu", "mem", "rx_bytes", "tx_bytes")}),
-            (now - _seconds(range), now))
+            span(range, now))
         keys = ("cpu_avg", "cpu_max", "mem_avg", "mem_max", "rx_bytes", "tx_bytes", "up_pct")
         nodes = []
         for row in rows:
@@ -221,7 +253,7 @@ class History(object):
         """Core-hours per user over all nodes, largest first. Processes shorter than one polling
         interval are partly missed, so these are lower bounds."""
         now = time.time() if now is None else now
-        rows = self._query("SELECT user, SUM(core_seconds) / 3600.0 FROM user_cpu WHERE t>=? AND t<=?"
+        rows = self._query("SELECT user, SUM(core_seconds) / 3600.0 FROM user_cpu WHERE t>=? AND t<?"
                            " AND core_seconds BETWEEN 0 AND 1e18 GROUP BY user ORDER BY 2 DESC, 1",
-                           (now - _seconds(range), now))
+                           span(range, now))
         return [{"user": u, "core_hours": round(h, 2)} for u, h in rows]

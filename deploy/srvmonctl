@@ -3,12 +3,18 @@
 import argparse
 import fcntl
 import getpass
+import io
 import os
 import pwd
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import termios
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 
 APP = os.environ.get("SRVMON_APP", "/opt/srvmon")
 CONF = os.environ.get("SRVMON_CONF", "/etc/srvmon/srvmon.conf")
@@ -19,13 +25,32 @@ KEY_RE = re.compile(r"^[a-z0-9-]+ [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$")
 sys.path.insert(0, APP)
 sys.dont_write_bytecode = True
 try:
-    from srvmon import config
+    from srvmon import config, remote
 except ImportError:
     sys.exit("ERROR: srvmon is not installed in %s" % APP)
 
 
 class Failure(Exception):
     pass
+
+
+LANG = "en"
+
+
+def T(en, ko):
+    """The text in the chosen language."""
+    return ko if LANG == "ko" else en
+
+
+def choose_language(wanted):
+    global LANG
+    value = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
+    LANG = wanted or ("ko" if value.lower().startswith("ko") else "en")
+    # Python 3.6 in the C locale can neither print nor read anything but ASCII.
+    if sys.stdout.encoding.lower() in ("ascii", "ansi_x3.4-1968", "us-ascii"):
+        sys.stdout = io.TextIOWrapper(sys.stdout.detach(), "utf-8", "replace", line_buffering=True)
+        sys.stderr = io.TextIOWrapper(sys.stderr.detach(), "utf-8", "replace", line_buffering=True)
+        sys.stdin = io.TextIOWrapper(sys.stdin.detach(), "utf-8", "replace")
 
 
 def load(path=CONF):
@@ -37,7 +62,8 @@ def load(path=CONF):
 
 def need_root():
     if os.geteuid() != 0:
-        raise Failure("this needs root: sudo %s %s" % (SELF, " ".join(sys.argv[1:2])))
+        raise Failure(T("this needs root: sudo %s %s", "관리자 권한이 필요합니다. 앞에 sudo를 붙여 실행하세요: sudo %s %s")
+                      % (SELF, " ".join(sys.argv[1:])))
 
 
 def as_service(cfg, argv, **kw):
@@ -59,8 +85,9 @@ def as_service(cfg, argv, **kw):
             os.setuid(pw.pw_uid)
         os.umask(0o077)
 
-    return subprocess.run(argv, preexec_fn=drop, start_new_session=True, cwd="/", env={"PATH": "/usr/bin:/bin", "HOME": cfg.data_dir},
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, **kw)
+    return subprocess.run(argv, preexec_fn=drop, start_new_session=True, cwd="/",
+                          env={"PATH": "/usr/bin:/bin", "HOME": cfg.data_dir}, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, universal_newlines=True, **kw)
 
 
 def public_key(cfg):
@@ -157,7 +184,7 @@ def cmd_bundle(args):
     need_root()
     path = args.file or BUNDLE
     write_bundle(load(), path)
-    print("wrote %s (run it as root on each sub node)" % path)
+    print(T("wrote %s (run it as root on each sub node)", "%s 파일을 만들었습니다. 연결할 서버마다 sudo로 실행하세요.") % path)
 
 
 def scan_host_key(cfg, address, port):
@@ -165,13 +192,20 @@ def scan_host_key(cfg, address, port):
     r = as_service(cfg, ["ssh-keyscan", "-T", "8", "-p", str(port), "-t", "ed25519,ecdsa,rsa", address])
     lines = [l for l in r.stdout.splitlines() if l and not l.startswith("#")]
     if not lines:
-        raise Failure("no SSH answer from %s port %d. Is the node on, is the address right, does its firewall "
-                      "allow SSH?%s" % (address, port, "\n" + r.stderr.strip() if r.stderr.strip() else ""))
+        raise Failure(T("no SSH answer from %s port %d. Is the node on, is the address right, does its firewall "
+                        "allow SSH?%s",
+                        "%s 포트 %d에서 SSH(원격 접속) 응답이 없습니다. 서버가 켜져 있는지, 주소가 맞는지, 그 서버의 방화벽이 "
+                        "SSH를 막지 않는지 확인하세요.%s")
+                      % (address, port, "\n" + r.stderr.strip() if r.stderr.strip() else ""))
     text = "\n".join(sorted(lines)) + "\n"
-    r = as_service(cfg, ["ssh-keygen", "-l", "-f", "-"], input=text)
+    return text, fingerprints(cfg, address, text)
+
+
+def fingerprints(cfg, address, keys):
+    r = as_service(cfg, ["ssh-keygen", "-l", "-f", "-"], input=keys)
     if r.returncode or not r.stdout.strip():
-        raise Failure("cannot read the host key of %s: %s" % (address, r.stderr.strip()))
-    return text, r.stdout.strip().splitlines()
+        raise Failure(T("cannot read the host key of %s: %s", "%s의 지문을 읽을 수 없습니다: %s") % (address, r.stderr.strip()))
+    return r.stdout.strip().splitlines()
 
 
 def known_hosts_name(address, port):
@@ -189,24 +223,35 @@ def trust_host_key(cfg, address, port, text):
     r = as_service(cfg, ["sh", "-c", 'cat >> "$1"', "sh", os.path.join(cfg.data_dir, ".ssh", "known_hosts")],
                    input=text)
     if r.returncode:
-        raise Failure("cannot save the host key: %s" % r.stderr.strip())
+        raise Failure(T("cannot save the host key: %s", "서버 지문을 저장할 수 없습니다: %s") % r.stderr.strip())
+
+
+def trusted_keys(cfg, address, port):
+    """{(type, key)} approved earlier for this address."""
+    r = as_service(cfg, ["ssh-keygen", "-F", known_hosts_name(address, port),
+                         "-f", os.path.join(cfg.data_dir, ".ssh", "known_hosts")])
+    return {tuple(l.split()[1:3]) for l in r.stdout.splitlines() if l and not l.startswith("#")}
 
 
 def bmc_password(args):
     if not args.bmc_user:
         return ""
     if sys.stdin.isatty():
-        return getpass.getpass("BMC (IPMI) password for %s: " % args.bmc_user)
+        return getpass.getpass(T("BMC (IPMI) password for %s: ", "원격 전원 장치(IPMI)의 %s 비밀번호: ") % args.bmc_user)
     return sys.stdin.readline().rstrip("\r\n")
 
 
-def cmd_add_node(args):
-    need_root()
-    cfg = load()
-    if cfg.node(args.name):
-        raise Failure("%s is already in %s" % (args.name, CONF))
-    if bool(args.bmc_address) != bool(args.bmc_user):
-        raise Failure("--bmc-address and --bmc-user belong together")
+def register(cfg, args, keys):
+    """Writes the conf first, then the approved key. If it stops in between, guided mode asks for the
+    fingerprint again and goes on from there."""
+    with ConfLock():
+        write_conf(read_conf().rstrip("\n") + "\n" + args.section)
+    trust_host_key(cfg, args.address, args.ssh_port, keys)
+    write_bundle(cfg, BUNDLE)
+    print(T("Added %s to %s.", "%s 서버를 등록했습니다(%s).") % (args.name, CONF))
+
+
+def node_section(args):
     values = [("address", args.address), ("label", args.label), ("group", args.group),
               ("ssh_port", args.ssh_port if args.ssh_port != 22 else None), ("mac", args.mac),
               ("wol_broadcast", args.wol_broadcast), ("bmc_address", args.bmc_address),
@@ -218,39 +263,583 @@ def cmd_add_node(args):
             continue
         value = str(value)
         if value != value.strip() or any(ord(c) < 32 for c in value):
-            raise Failure("%s: spaces at the ends and control characters are not possible" % key)
+            raise Failure(T("%s: spaces at the ends and control characters are not possible",
+                            "%s: 맨 앞뒤의 빈칸이나 특수 제어 문자는 쓸 수 없습니다") % key)
         section += "%s = %s\n" % (key, value)
+    return section
+
+
+def print_manual(address, port, option=""):
+    print("    scp %s%s %s:node-setup.sh" % ("" if port == 22 else "-P %d " % port, BUNDLE, address))
+    print("    ssh -t %s%s sudo sh ./node-setup.sh%s" % ("" if port == 22 else "-p %d " % port, address, option))
+
+
+def cmd_add_node(args):
+    need_root()
+    cfg = load()
+    if cfg.node(args.name):
+        raise Failure(T("%s is already in %s", "%s: 이미 %s에 등록된 이름입니다") % (args.name, CONF))
+    if bool(args.bmc_address) != bool(args.bmc_user):
+        raise Failure(T("--bmc-address and --bmc-user belong together", "--bmc-address와 --bmc-user는 함께 써야 합니다"))
+    args.section = node_section(args)
     # Check the values before the network is touched.
     if not config.ADDR_RE.match(args.address) or not config.NAME_RE.match(args.name):
-        raise Failure("invalid node name or address")
+        raise Failure(T("invalid node name or address", "서버 이름이나 주소에 쓸 수 없는 글자가 있습니다"))
     if not 1 <= args.ssh_port <= 65535:
-        raise Failure("--ssh-port is out of range")
+        raise Failure(T("--ssh-port is out of range", "--ssh-port는 1~65535여야 합니다"))
 
     keys, prints = scan_host_key(cfg, args.address, args.ssh_port)
-    print("The machine at %s port %d identifies itself with:" % (args.address, args.ssh_port))
+    print(T("The machine at %s port %d identifies itself with:", "%s 포트 %d에 있는 서버의 지문(서버마다 다른 고유 번호):")
+          % (args.address, args.ssh_port))
     for line in prints:
         print("    " + line)
-    print("Make sure it is really your node. On the node, this prints the same values:")
+    print(T("Make sure it is really your node. On the node, this prints the same values:",
+            "정말 내 서버인지 확인하세요. 연결할 서버에서 아래 명령을 실행하면 같은 값이 나와야 합니다:"))
     print("    for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $k; done")
     if not args.yes:
-        sys.stdout.write("Are they the same? Type yes to add the node: ")
+        sys.stdout.write(T("Are they the same? Type yes to add the node: ", "같은가요? 같으면 yes 를 입력하세요: "))
         sys.stdout.flush()
-        if sys.stdin.readline().strip().lower() not in ("y", "yes"):
-            raise Failure("not added; nothing was changed")
+        if sys.stdin.readline().strip().lower() not in YES:
+            raise Failure(T("not added; nothing was changed", "등록하지 않았습니다. 바뀐 것은 없습니다."))
 
-    with ConfLock():
-        write_conf(read_conf().rstrip("\n") + "\n" + section)
-    trust_host_key(cfg, args.address, args.ssh_port, keys)
-    write_bundle(cfg, BUNDLE)
-    print("Added %s to %s." % (args.name, CONF))
+    register(cfg, args, keys)
     if not args.no_restart:
         restart()
-    scp_port = "" if args.ssh_port == 22 else "-P %d " % args.ssh_port
-    ssh_port = "" if args.ssh_port == 22 else "-p %d " % args.ssh_port
-    print("\nIf the node is not prepared yet, run these two commands here (your own account must have sudo there):")
-    print("    scp %s%s %s:node-setup.sh" % (scp_port, BUNDLE, args.address))
-    print("    ssh -t %s%s sudo sh ./node-setup.sh" % (ssh_port, args.address))
-    print("Add --monitor-only at the end if srvmon must not be able to shut it down.")
+    print(T("\nIf the node is not prepared yet, run these two commands here (your own account must have sudo there):",
+            "\n그 서버를 아직 준비하지 않았다면 여기서 아래 두 줄을 실행하세요(그 서버에서 sudo를 쓸 수 있는 본인 계정 필요):"))
+    print_manual(args.address, args.ssh_port)
+    print(T("Add --monitor-only at the end if srvmon must not be able to shut it down.",
+            "srvmon이 그 서버를 끄지 못하게 하려면 끝에 --monitor-only 를 붙이세요."))
+    print(T("Or let srvmonctl do it step by step:  sudo %s add-node",
+            "물어보는 대로 답하며 하려면:  sudo %s add-node") % SELF)
+
+
+# ---------------------------------------------------------------- add-node, step by step
+
+YES = ("y", "yes", "예", "네", "ㅇ", "응")
+NO = ("n", "no", "아니오", "아니요", "아뇨")
+
+
+def say(en, ko):
+    print(T(en, ko))
+
+
+def read_answer(prompt):
+    """One line from the terminal. Keys pressed before the question was visible do not count."""
+    termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    line = sys.stdin.readline()
+    if not line:                    # Ctrl-D
+        raise KeyboardInterrupt
+    return line.strip()
+
+
+def ask(prompt, default="", problem=None):
+    """Asks until problem(answer) returns nothing."""
+    while True:
+        answer = read_answer("%s%s: " % (prompt, " [%s]" % default if default else "")) or default
+        if not all(c.isprintable() for c in answer) or "\ufffd" in answer:
+            why = T("That contains keys that cannot be used (arrow keys, for example). Please type it again.",
+                    "쓸 수 없는 글자가 섞였습니다(화살표 키 등). 다시 입력하세요.")
+        else:
+            why = problem(answer) if problem else None
+        if not why:
+            return answer
+        print("  ! " + why)
+
+
+def ask_yes(prompt, default):
+    """default: True, False, or None = an explicit answer is needed."""
+    hint = {True: " [Y/n]", False: " [y/N]", None: " (yes/no)"}[default]
+    while True:
+        answer = read_answer(prompt + hint + ": ").lower()
+        if not answer and default is not None:
+            return default
+        if answer in YES:
+            return True
+        if answer in NO:
+            return False
+        say("  ! Please answer yes or no.", "  ! yes 또는 no 로 답하세요.")
+
+
+def probe(address, port):
+    """"ok" | "refused" | "silent" | "unknown-name" | "self": what answers at this address."""
+    try:
+        infos = socket.getaddrinfo(address, port, 0, socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return "unknown-name"
+    result = "silent"
+    for family, kind, proto, _, target in infos:
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            try:
+                s.connect(target)       # sends nothing; the kernel picks our own address for the way there
+                if s.getsockname()[0] == target[0] or target[0] in ("0.0.0.0", "::"):
+                    return "self"
+            except OSError:
+                pass
+        with socket.socket(family, kind, proto) as s:
+            s.settimeout(6)
+            try:
+                s.connect(target)
+                return "ok"
+            except ConnectionRefusedError:
+                result = "refused"
+            except OSError:
+                pass
+    return result
+
+
+def best_key(text):
+    """The one key line that is shown, compared and trusted. Others would be trusted without a look."""
+    lines = text.splitlines()
+    for kind in ("ssh-ed25519", "ecdsa-", "ssh-rsa"):
+        for line in lines:
+            if line.split()[1].startswith(kind):
+                return line + "\n"
+    raise Failure(T("this server offers no usable key", "이 서버에는 쓸 수 있는 지문이 없습니다"))
+
+
+def ask_address(cfg, args):
+    """Fills in address, ssh_port and keys. -> a node that is already registered there, or None."""
+    say("\n1. Address of the server to connect\n"
+        "   An IP address or a host name.  Example: 192.0.2.11\n"
+        "   On that server, this shows it:  hostname -I",
+        "\n1. 연결할 서버의 주소\n"
+        "   네트워크에서 그 서버를 찾는 번호(IP 주소)나 이름입니다.  예: 192.0.2.11\n"
+        "   그 서버에서 이 명령을 실행하면 나옵니다:  hostname -I")
+
+    def problem(value):
+        if not value:
+            return T("An address is needed.", "주소를 입력해야 합니다.")
+        if not config.ADDR_RE.match(value.rpartition("@")[2]):
+            return T("This is not an address. It looks like 192.0.2.11 or server1.example.org.",
+                     "주소 모양이 아닙니다. 192.0.2.11 이나 server1.example.org 처럼 입력하세요.")
+
+    default = ""
+    while True:
+        user, _, address = ask(T("   Address", "   주소"), default, problem).rpartition("@")
+        if config.USER_RE.match(user):
+            args.account = user             # typed as in "ssh alice@192.0.2.11"
+        port = args.ssh_port
+        while True:
+            for node in cfg.nodes[1:]:
+                if (node.address, node.ssh_port) == (address, port):
+                    args.address, args.ssh_port = address, port
+                    return node
+            say("   Looking for the server ...", "   서버를 찾는 중입니다 ...")
+            state = probe(address, port)
+            if state != "refused":
+                break
+            print(T("  ! There is a computer at %s, but port %d (the numbered door for remote login, SSH) is closed.\n"
+                    "    Either the SSH service is not running there, or it uses another port number.",
+                    "  ! %s에 컴퓨터는 있는데 %d번 포트(원격 접속 SSH가 드나드는 문 번호)가 닫혀 있습니다.\n"
+                    "    그 서버에 SSH가 꺼져 있거나, 다른 포트 번호를 쓰는 것입니다.") % (address, port))
+            answer = ask(T("   SSH port number there (press Enter to type another address)",
+                           "   그 서버의 SSH 포트 번호 (모르면 Enter: 주소부터 다시)"), "",
+                         lambda v: None if not v or (v.isdigit() and 1 <= int(v) <= 65535) else
+                         T("A number from 1 to 65535.", "1~65535 사이의 숫자를 입력하세요."))
+            if not answer:
+                break
+            port = int(answer)
+        if state == "ok":
+            try:
+                keys, _ = scan_host_key(cfg, address, port)
+                args.address, args.ssh_port, args.keys = address, port, best_key(keys)
+                say("   Found it.", "   서버를 찾았습니다.")
+                return None
+            except Failure:
+                print(T("  ! Something answers at %s port %d, but not as SSH (remote login). If logins there have just\n"
+                        "    failed several times, the server may be turning you away: wait two or three minutes.",
+                        "  ! %s 포트 %d에서 응답은 있지만 SSH(원격 접속)로 이어지지 않습니다. 방금 로그인을 여러 번\n"
+                        "    실패했다면 그 서버가 잠시 막는 중일 수 있으니 2~3분 뒤에 다시 하세요.") % (address, port))
+        elif state == "self":
+            say("  ! That is this main server itself. It is monitored already; type the address of another server.",
+                "  ! 지금 쓰고 있는 메인 서버의 주소입니다. 메인 서버는 이미 보고 있으니 다른 서버의 주소를 입력하세요.")
+        elif state == "unknown-name":
+            print(T("  ! No computer is known by the name %s. Check the spelling, or use the IP address.",
+                    "  ! %s(이)라는 이름의 컴퓨터를 찾을 수 없습니다. 철자를 확인하거나 IP 주소를 쓰세요.") % address)
+        elif state == "silent":
+            print(T("  ! No answer from %s. Check: is it the right address? Is the server on? Is it on the same\n"
+                    "    network? Does its firewall allow SSH (port %d)?",
+                    "  ! %s에서 응답이 없습니다. 주소가 맞는지, 서버가 켜져 있는지, 같은 네트워크인지,\n"
+                    "    그 서버의 방화벽이 SSH(포트 %d)를 막지 않는지 확인하세요.") % (address, port))
+        default = address if state == "silent" else ""
+
+
+def ask_details(cfg, args):
+    names = {n.name for n in cfg.nodes}
+    default = args.name or ""
+    if not default and not re.match(r"^[0-9.]+$|.*:", args.address):
+        default = args.address.split(".")[0]
+    if not config.NAME_RE.match(default) or default in names:
+        default = next(n for n in ("n%02d" % i for i in range(1, 10000)) if n not in names)
+    say("\n2. Name\n   Short name shown on the page: letters, digits, - and _.  Example: n01, gpu1",
+        "\n2. 이름\n   화면에 보일 짧은 이름입니다. 영문, 숫자, -, _ 만 쓸 수 있습니다.  예: n01, gpu1")
+    args.name = ask(T("   Name", "   이름"), default, lambda v:
+                    T("Only letters, digits, - and _ (no spaces, at most 63).",
+                      "영문, 숫자, -, _ 만 쓸 수 있습니다(빈칸 없이 63자까지).") if not config.NAME_RE.match(v) else
+                    T("That name is taken. Choose another one.", "이미 쓰는 이름입니다. 다른 이름을 정하세요.") if v in names
+                    else None)
+    say("\n3. Description (optional)\n   Anything that helps people recognise it.  Example: Room 301, GPU server",
+        "\n3. 설명 (없어도 됨)\n   사람이 알아보기 쉬운 말을 적습니다.  예: 301호 GPU 서버")
+    args.label = ask(T("   Description (Enter = none)", "   설명 (없으면 Enter)"), args.label or "")
+
+
+def ask_rights():
+    """-> options for node-setup.sh"""
+    say("\n4. What may srvmon do there?\n"
+        "   1 = watch, and also shut down, restart and stop programs (administrators only)\n"
+        "   2 = only watch",
+        "\n4. 무엇까지 허용할까요?\n"
+        "   1 = 상태 보기 + 종료·재시작·프로그램 끝내기 (관리자만 할 수 있음)\n"
+        "   2 = 상태 보기만")
+    answer = ask(T("   1 or 2", "   1 또는 2"), "1",
+                 lambda v: None if v in ("1", "2") else T("Type 1 or 2.", "1 이나 2 를 입력하세요."))
+    return ["--monitor-only"] if answer == "2" else []
+
+
+def ask_power_on(args):
+    say("\n5. Switching it on from the page (optional)\n"
+        "   A server that is off cannot be reached by remote login, so this needs extra preparation.\n"
+        "   You can add it later. If you are not sure, just press Enter.",
+        "\n5. 꺼진 서버를 화면에서 켜기 (없어도 됨)\n"
+        "   꺼진 서버에는 원격 접속이 안 되므로 따로 준비가 필요합니다.\n"
+        "   나중에 해도 됩니다. 잘 모르겠으면 그냥 Enter를 누르세요.")
+    if args.mac or args.bmc_address or not ask_yes(T("   Set it up now?", "   지금 설정할까요?"), False):
+        return
+    say("   1 = IPMI: the server has its own remote power controller (Dell iDRAC, HPE iLO, Supermicro ...)\n"
+        "   2 = Wake-on-LAN: a wake-up signal to the network card; for ordinary PCs on the same network",
+        "   1 = IPMI: 서버에 달린 원격 전원 장치 (Dell iDRAC, HPE iLO, Supermicro 등)\n"
+        "   2 = Wake-on-LAN: 랜카드에 켜기 신호를 보내는 방법. 같은 네트워크의 일반 PC용")
+    way = ask(T("   1 or 2 (Enter = later)", "   1 또는 2 (나중에 하려면 Enter)"), "",
+              lambda v: None if v in ("", "1", "2") else T("Type 1 or 2, or press Enter.", "1 이나 2, 또는 Enter를 누르세요."))
+    if way == "1":
+        args.bmc_address = ask(T("   Address of the power controller (not of the server), e.g. 192.0.2.111",
+                                 "   전원 장치의 주소 (서버 주소와 다름, 예: 192.0.2.111)"), "",
+                               lambda v: None if config.ADDR_RE.match(v) and v != args.address else
+                               T("The controller has an address of its own.", "서버 주소와 다른, 전원 장치만의 주소가 필요합니다."))
+        args.bmc_user = ask(T("   Administrator account of the controller", "   전원 장치의 관리자 계정 이름"), "",
+                            lambda v: None if v and not v.startswith("-") else
+                            T("An account name is needed.", "계정 이름이 필요합니다."))
+        if not shutil.which("ipmitool"):
+            say("   Note: the program ipmitool is missing here. Install it later (dnf or apt install ipmitool).",
+                "   참고: 이 메인 서버에 ipmitool 프로그램이 없습니다. 나중에 설치하세요 (dnf 또는 apt install ipmitool).")
+    elif way == "2":
+        args.mac = ask(T("   Number of the network card (MAC), e.g. 00:11:22:33:44:55; 'ip link' on that server shows it",
+                         "   랜카드 고유 번호 MAC (예: 00:11:22:33:44:55, 그 서버에서 ip link 로 확인)"), "",
+                       lambda v: None if config.MAC_RE.match(v) else
+                       T("Six pairs, like 00:11:22:33:44:55.", "00:11:22:33:44:55 처럼 두 글자씩 여섯 묶음입니다."))
+
+
+def approve_key(cfg, address, keys, changed=False):
+    """Shows one fingerprint and asks. Only this one key becomes trusted."""
+    parts = fingerprints(cfg, address, keys)[0].split()
+    kind = keys.split()[1]
+    path = "/etc/ssh/ssh_host_%s_key.pub" % ("ed25519" if "ed25519" in kind else "ecdsa" if "ecdsa" in kind else "rsa")
+    say("\nIs it really your server?\n"
+        "   Every server has a fingerprint: a number of its own, like a person's. Compare it once now, so that\n"
+        "   srvmon never talks to another computer pretending to be your server.",
+        "\n정말 내 서버인지 확인\n"
+        "   사람처럼 서버에도 저마다 다른 지문(고유 번호)이 있습니다. 처음 한 번만 비교해 두면, 다른 컴퓨터가\n"
+        "   내 서버인 척해도 srvmon이 속지 않습니다.")
+    if changed:
+        print(T("   ! The fingerprint of %s is DIFFERENT from the one approved before. That is normal only if the\n"
+                "     server was reinstalled or replaced. If you do not know why, answer no.",
+                "   ! %s의 지문이 전에 확인한 것과 다릅니다. 서버를 다시 설치했거나 교체했을 때만 정상입니다.\n"
+                "     이유를 모르겠으면 no 라고 답하세요.") % address)
+    print(T("\n   Fingerprint of %s:\n       %s\n", "\n   %s 서버의 지문:\n       %s\n") % (address, parts[1]))
+    print(T("   How to compare: at that server's own keyboard and screen, or in a window where you are already\n"
+            "   logged in to it, run this. The part starting with SHA256: must be the same.\n       %s\n"
+            "   If you cannot check now, answer no: nothing is changed, and you can come back any time.",
+            "   비교하는 법: 그 서버에 직접 연결된 키보드와 화면, 또는 예전부터 그 서버에 접속해 둔 창에서\n"
+            "   아래 명령을 실행하세요. SHA256: 으로 시작하는 부분이 똑같아야 합니다.\n       %s\n"
+            "   지금 확인할 수 없으면 no 라고 답하세요. 아무것도 바뀌지 않으며, 언제든 다시 하면 됩니다.")
+          % ("ssh-keygen -lf " + path))
+    return ask_yes(T("   Are they the same?", "   똑같은가요?"), None)
+
+
+def invoking_user():
+    """The person behind sudo, or None for a direct root login."""
+    try:
+        pw = pwd.getpwuid(int(os.environ.get("SUDO_UID", "0")))
+    except (KeyError, ValueError):
+        return None
+    return pw if pw.pw_uid != 0 else None
+
+
+def run_as(pw, argv, **kw):
+    """Run argv as that person, with their home and ssh settings, on this terminal."""
+    def drop():
+        os.initgroups(pw.pw_name, pw.pw_gid)
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+
+    env = {k: v for k, v in os.environ.items() if k in ("TERM", "LANG", "LANGUAGE") or k.startswith("LC_")}
+    env.update(PATH="/usr/local/bin:/usr/bin:/bin", HOME=pw.pw_dir, USER=pw.pw_name, LOGNAME=pw.pw_name,
+               SHELL=pw.pw_shell or "/bin/sh")
+    home = pw.pw_dir if os.path.isdir(pw.pw_dir) else "/"
+    return subprocess.run(argv, preexec_fn=drop, cwd=home, env=env, **kw)
+
+
+# Run on the server to be connected. Quoted for any login shell (sh, csh, fish): no ' and no ! inside.
+# The file is opened by the person, not by root: root may not read a home folder mounted from another server.
+_UPLOAD = """sh -c 'umask 077; f=$(mktemp "${HOME:-/tmp}/.srvmon-setup.XXXXXX") && cat > "$f" && echo "SRVMON-FILE $f"'"""
+_SETUP = """sh -c 'f=$1; shift; trap "rm -f \\"$f\\"" EXIT; trap "exit 130" INT TERM HUP; """ \
+         """if [ "$(id -u)" = 0 ]; then sh -s -- "$@"; else sudo sh -s -- "$@"; fi < "$f"' sh %s %s"""
+
+
+def blocked(cfg, node):
+    """A recent SSH server (OpenSSH 9.8+) hangs up on an address for a while after several failed logins."""
+    if probe(node.address, node.ssh_port) != "ok":
+        return None
+    try:
+        scan_host_key(cfg, node.address, node.ssh_port)
+        return None
+    except Failure:
+        return T("that server is turning this machine away at the moment, as it does for a while after failed logins.\n"
+                 "    Wait two or three minutes, then try again",
+                 "그 서버가 지금 이 컴퓨터의 접속을 잠시 막고 있습니다. 로그인 실패가 이어지면 자동으로 그렇게 됩니다.\n"
+                 "    2~3분 기다렸다가 다시 하세요")
+
+
+def prepare_once(cfg, pw, account, node, keys, options):
+    """Copies node-setup.sh over and runs it there with sudo. -> None on success, otherwise the reason."""
+    tmp = tempfile.mkdtemp(prefix="srvmon-add-")
+    target, common = ["--", node.address], []
+    terminal = termios.tcgetattr(sys.stdin)
+    try:
+        # Exactly the key approved a moment ago, and no other: ssh then has nothing left to ask.
+        known = os.path.join(tmp, "known_hosts")
+        with open(known, "w") as f:
+            f.write(" ".join([node.address] + keys.split()[1:3]) + "\n")
+        for path in (known, tmp):
+            os.chown(path, pw.pw_uid, pw.pw_gid)
+        common = ["-o", "UserKnownHostsFile=" + known, "-o", "GlobalKnownHostsFile=/dev/null",
+                  "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=" + node.address, "-o", "CheckHostIP=no",
+                  "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=15", "-o", "LogLevel=ERROR",
+                  # One connection for both steps, so the login password is asked for once.
+                  "-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", "ControlPath=" + os.path.join(tmp, "c"),
+                  "-p", str(node.ssh_port), "-l", account]
+        sys.stdout.flush()
+        with open(BUNDLE, "rb") as script:
+            r = run_as(pw, ["ssh", "-T"] + common + target + [_UPLOAD], stdin=script, stdout=subprocess.PIPE)
+        found = re.findall(r"^SRVMON-FILE (/[A-Za-z0-9/._@+-]+)\s*$", r.stdout.decode("utf-8", "replace"), re.M)
+        if r.returncode == 255:
+            return blocked(cfg, node) or T("could not log in to the server as %s (the line above says why). Check the account and the password",
+                     "%s 계정으로 그 서버에 로그인하지 못했습니다(바로 위에 이유가 나옵니다). 계정 이름이나 비밀번호를 확인하세요") % account
+        if r.returncode or not found:
+            return T("logged in as %s, but could not copy a file into the home folder there",
+                     "%s 계정으로 로그인은 됐지만 그 서버의 홈 폴더에 파일을 복사하지 못했습니다") % account
+        say("   Logged in. Now changing that server; if it asks for a [sudo] password, it is that server's.",
+            "   로그인했습니다. 이제 그 서버를 준비합니다. [sudo] 비밀번호를 물으면 그 서버의 비밀번호를 입력하세요.")
+        sys.stdout.flush()
+        r = run_as(pw, ["ssh", "-t"] + common + target +
+                   [_SETUP % (found[0], " ".join(options + ["--no-fingerprints", "--lang", LANG]))])
+        if r.returncode == 0:
+            return None
+        if r.returncode == 3:           # node-setup.sh has explained itself
+            return T("the server was not prepared; the line marked ERROR above says why",
+                     "그 서버를 준비하지 못했습니다. 바로 위에 '오류'로 시작하는 줄이 이유입니다")
+        if r.returncode == 127:
+            return T("that server has no sudo program. Use the account root there, or install sudo.",
+                     "그 서버에 sudo(관리자 권한으로 실행하는 프로그램)가 없습니다. 계정을 root로 하거나 sudo를 설치하세요")
+        if r.returncode == 255:
+            return T("the connection broke off", "연결이 중간에 끊겼습니다")
+        if r.returncode == 130:
+            return T("stopped", "멈췄습니다")
+        return T("%s may not use sudo (administrator rights) there, or the password was wrong",
+                 "%s 계정이 그 서버에서 sudo(관리자 권한)를 쓸 수 없거나, 비밀번호가 틀렸습니다") % account
+    except KeyboardInterrupt:
+        return T("stopped", "멈췄습니다")
+    finally:
+        run_as(pw, ["ssh"] + common + ["-O", "exit"] + target, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+               stderr=subprocess.DEVNULL)
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, terminal)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_connection(cfg, node):
+    """With the real srvmon key, the way the service does it. -> (ok, proof or reason, code)"""
+    argv = remote.ssh_argv(cfg, node)
+    # A connection of its own: a shared one would prove nothing and keep our pipes open.
+    argv[1:1] = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
+    try:
+        r = as_service(cfg, argv + ['[ ! -r /etc/os-release ] || . /etc/os-release; '
+                                    'printf "SRVMON %s, %s\\n" "$(uname -n)" "${PRETTY_NAME:-Linux}"'],
+                       timeout=cfg.ssh_timeout + 10)
+        err = r.stderr.lower()
+        for line in r.stdout.splitlines():
+            if r.returncode == 0 and line.startswith("SRVMON "):
+                return True, "".join(c for c in line[7:] if c.isprintable())[:200], "ok"
+    except subprocess.TimeoutExpired:
+        err = "timed out"
+    for code, needles, en, ko in (
+            ("changed", ("identification has changed",),
+             "its fingerprint is not the one approved before", "서버의 지문이 전에 확인한 것과 다릅니다"),
+            ("unknown-key", ("host key",), "its fingerprint is not approved yet", "서버의 지문을 아직 확인하지 않았습니다"),
+            ("unprepared", ("permission denied", "too many authentication"),
+             "it does not accept srvmon's key: it is not prepared yet, or its SSH settings (AllowUsers, AllowGroups) "
+             "leave out the account srvmon",
+             "srvmon의 접속을 받아 주지 않습니다. 아직 준비하지 않았거나, 그 서버의 SSH 설정(AllowUsers, AllowGroups)이 "
+             "srvmon 계정을 막는 것입니다"),
+            ("blocked", ("connection reset", "connection closed", "closed by remote"),
+             "the server hangs up; after several failed logins it does so for a few minutes",
+             "그 서버가 접속을 바로 끊습니다. 로그인 실패가 이어지면 몇 분 동안 그렇게 합니다"),
+            ("off", ("refused",), "remote login (SSH) is not running there", "그 서버에 원격 접속(SSH)이 꺼져 있습니다"),
+            ("off", ("could not resolve", "name or service"), "its name is unknown", "그 이름의 서버를 찾을 수 없습니다"),
+            ("off", ("timed out", "no route", "unreachable"),
+             "no answer: it is off, or a firewall or the network is in the way",
+             "응답이 없습니다. 서버가 꺼져 있거나 방화벽·네트워크에 막혔습니다")):
+        if any(n in err for n in needles):
+            return False, T(en, ko), code
+    lines = [l for l in err.splitlines() if l.strip()] or ["?"]
+    return False, "".join(c for c in lines[-1] if c.isprintable())[:200], "other"
+
+
+def prepare_and_test(cfg, node, keys, options, account):
+    """-> exit code"""
+    again = T("The server stays registered. To continue later, run the same command again:\n    sudo %s add-node",
+              "서버 등록은 그대로 남아 있습니다. 나중에 같은 명령을 실행하면 여기서부터 이어집니다:\n    sudo %s add-node") % SELF
+
+    def manual():
+        say("\nOr do it by hand: run these two commands here, with your own account. If ssh asks about the\n"
+            "fingerprint, it is the one you have just compared.",
+            "\n직접 하려면 본인 계정으로 이 서버에서 아래 두 줄을 실행하세요. 지문을 물으면 방금 비교한 그 값입니다.")
+        print_manual(node.address, node.ssh_port, "".join(" " + o for o in options))
+
+    pw = invoking_user()
+    say("\nPrepare that server now?\n"
+        "   This logs in there with YOUR account and creates a separate account for srvmon.\n"
+        "   You may be asked for your password on that server twice: for the login and for sudo (administrator\n"
+        "   rights). Nothing appears while you type it. srvmon neither sees nor stores it.",
+        "\n그 서버를 지금 준비할까요?\n"
+        "   본인 계정으로 그 서버에 접속해 srvmon 전용 계정을 만듭니다.\n"
+        "   그 서버의 비밀번호를 두 번 물을 수 있습니다(로그인할 때, 관리자 권한 sudo를 쓸 때).\n"
+        "   입력해도 화면에는 아무것도 보이지 않는 것이 정상입니다. srvmon은 비밀번호를 보거나 저장하지 않습니다.")
+    if pw is None:
+        say("   You are logged in as root directly, so there is no personal account to use.",
+            "   지금 root로 직접 로그인한 상태라 사용할 본인 계정이 없습니다.")
+        manual()
+        print("\n" + again)
+        return 0
+    if not ask_yes(T("   Prepare it now?", "   지금 준비할까요?"), True):
+        manual()
+        print("\n" + again)
+        return 0
+    account = account or pw.pw_name
+    while True:
+        account = ask(T("   Your account on that server (it must be allowed to use sudo)",
+                        "   그 서버에서 쓰는 본인 계정 (sudo를 쓸 수 있어야 함)"), account,
+                      lambda v: None if config.USER_RE.match(v) else
+                      T("That is not an account name.", "계정 이름으로 쓸 수 없는 글자가 있습니다."))
+        problem = prepare_once(cfg, pw, account, node, keys, options)
+        if not problem:
+            break
+        print("\n  ! " + problem)
+        if not ask_yes(T("   Try again?", "   다시 해 볼까요?"), True):
+            manual()
+            print("\n" + again)
+            return 1
+    say("\nTesting the connection the way srvmon uses it ...", "\nsrvmon이 실제로 쓰는 방법으로 연결을 시험합니다 ...")
+    ok, text, _ = test_connection(cfg, node)
+    if not ok:
+        print(T("NOT CONNECTED: %s.", "연결 안 됨: %s.") % text)
+        print(again)
+        return 1
+    print(T("CONNECTED: %s", "연결 성공: %s") % text)
+    print(T("%s appears on the web page within a minute.", "1분 안에 웹 화면에 %s 서버가 나타납니다.") % node.name)
+    return 0
+
+
+def unfinished(cfg):
+    """Registered servers that are on but do not let srvmon in yet: [(node, reason)]"""
+    subs = cfg.nodes[1:]
+    if not subs:
+        return []
+    say("Checking the servers registered so far ...", "이미 등록된 서버를 확인하는 중입니다 ...")
+    with ThreadPoolExecutor(min(16, len(subs))) as pool:
+        results = list(pool.map(lambda n: test_connection(cfg, n), subs))
+    return [(n, r[1]) for n, r in zip(subs, results) if r[2] in ("unprepared", "unknown-key", "changed", "blocked")]
+
+
+def resume(cfg, node, account):
+    """Finish a server that is in the conf already."""
+    print(T("\nContinuing with %s (%s).", "\n%s 서버(%s) 연결을 이어서 합니다.") % (node.name, node.address))
+    try:
+        keys = best_key(scan_host_key(cfg, node.address, node.ssh_port)[0])
+    except Failure as e:
+        raise Failure(blocked(cfg, node) or e)
+    trusted = trusted_keys(cfg, node.address, node.ssh_port)
+    if tuple(keys.split()[1:3]) not in trusted:
+        if not approve_key(cfg, node.address, keys, changed=bool(trusted)):
+            raise Failure(T("not continued; nothing was changed", "이어서 하지 않았습니다. 바뀐 것은 없습니다."))
+        trust_host_key(cfg, node.address, node.ssh_port, keys)
+    write_bundle(cfg, BUNDLE)
+    return prepare_and_test(cfg, node, keys, ask_rights(), account)
+
+
+def cmd_guided(args):
+    need_root()
+    cfg = load()
+    args.account = None
+    if not 1 <= args.ssh_port <= 65535:
+        raise Failure(T("--ssh-port is out of range", "--ssh-port는 1~65535여야 합니다"))
+    # A half-typed Korean letter must not end the program.
+    sys.stdin = io.TextIOWrapper(sys.stdin.detach(), sys.stdin.encoding, "replace")
+    if bool(args.bmc_address) != bool(args.bmc_user):
+        raise Failure(T("--bmc-address and --bmc-user belong together", "--bmc-address와 --bmc-user는 함께 써야 합니다"))
+    committed = False
+    try:
+        say("Connect a server to srvmon\n"
+            "   A value in [ ] is used when you just press Enter. Ctrl-C stops at any time.\n"
+            "   Nothing is changed until you have confirmed the server's fingerprint.",
+            "srvmon에 서버 연결하기\n"
+            "   [ ] 안의 값은 그냥 Enter를 누르면 쓰입니다. 언제든 Ctrl-C를 누르면 멈춥니다.\n"
+            "   서버의 지문을 확인해 주기 전에는 아무것도 바꾸지 않습니다.")
+        for node, reason in unfinished(cfg):
+            print(T("\n%s (%s) is registered but not connected: %s.", "\n%s 서버(%s)는 등록됐지만 아직 연결되지 않았습니다: %s.")
+                  % (node.name, node.address, reason))
+            if ask_yes(T("   Finish this one?", "   이 서버부터 마저 할까요?"), True):
+                return resume(cfg, node, None)
+        preset_port = args.ssh_port
+        while True:
+            node = ask_address(cfg, args)
+            if node is None:
+                break
+            ok, text, _ = test_connection(cfg, node)
+            if not ok:
+                print(T("   This server is registered as %s, but not connected: %s.",
+                        "   이미 %s(이)라는 이름으로 등록됐지만 연결되지 않은 서버입니다: %s.") % (node.name, text))
+                if ask_yes(T("   Finish it now?", "   지금 마저 할까요?"), True):
+                    return resume(cfg, node, args.account)
+            else:
+                print(T("  ! This server is already connected as %s. Type the address of another one.",
+                        "  ! 이미 %s(이)라는 이름으로 연결된 서버입니다. 다른 서버의 주소를 입력하세요.") % node.name)
+            args.ssh_port = preset_port
+        ask_details(cfg, args)
+        options = ask_rights()
+        ask_power_on(args)
+        args.section = node_section(args)
+        if not approve_key(cfg, args.address, args.keys):
+            raise Failure(T("not added; nothing was changed", "등록하지 않았습니다. 바뀐 것은 없습니다."))
+        committed = True
+        print("")
+        register(cfg, args, args.keys)
+        try:
+            cfg = load()
+            return prepare_and_test(cfg, cfg.node(args.name), args.keys, options, args.account)
+        finally:
+            # Not earlier: the service would knock with a key that is not accepted yet, and servers
+            # that count failed logins might shut this machine out in the middle of the preparation.
+            restart()
+    except KeyboardInterrupt:
+        if committed:
+            print(T("\n\nStopped. The server is registered but not ready yet. To continue:  sudo %s add-node",
+                    "\n\n멈췄습니다. 서버는 등록됐지만 준비가 끝나지 않았습니다. 이어서 하려면:  sudo %s add-node") % SELF)
+        else:
+            say("\n\nStopped. Nothing was changed.", "\n\n멈췄습니다. 바뀐 것은 없습니다.")
+        return 130
 
 
 def cmd_remove_node(args):
@@ -258,35 +847,48 @@ def cmd_remove_node(args):
     cfg = load()
     node = cfg.node(args.name)
     if node is None or node.role == "main":
-        raise Failure("there is no sub node %s in %s" % (args.name, CONF))
+        raise Failure(T("there is no sub node %s in %s", "%s: %s에 등록된 서버가 아닙니다. 이름은 srvmonctl list 로 확인하세요.")
+                      % (args.name, CONF))
     with ConfLock():
         write_conf(without_node(read_conf(), args.name))
     if not any(n is not node and (n.address, n.ssh_port) == (node.address, node.ssh_port) for n in cfg.nodes):
         forget_host_key(cfg, node.address, node.ssh_port)
-    print("Removed %s from %s." % (args.name, CONF))
+    print(T("Removed %s from %s.", "%s 서버를 목록(%s)에서 뺐습니다.") % (args.name, CONF))
     if not args.no_restart:
         restart()
-    print("To take srvmon's access away on that node, run there:  sudo sh ./node-setup.sh --remove")
+    write_bundle(cfg, BUNDLE)
+    print(T("\nsrvmon's account is still on that machine. To remove it there too, run these two commands here:",
+            "\n그 서버에는 srvmon 전용 계정이 아직 남아 있습니다. 그것까지 지우려면 여기서 아래 두 줄을 실행하세요:"))
+    print_manual(node.address, node.ssh_port, " --remove")
+
+
+def width(text):
+    """Columns on a terminal: Korean letters take two."""
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
 
 
 def cmd_list(args):
-    rows = [("NAME", "ADDRESS", "PORT", "GROUP", "WAKE-ON-LAN", "IPMI", "LABEL")]
+    rows = [T(("NAME", "ADDRESS", "PORT", "GROUP", "WAKE-ON-LAN", "IPMI", "LABEL"),
+              ("이름", "주소", "포트", "그룹", "WOL 켜기", "IPMI 주소", "설명"))]
     for n in load().nodes:
         if n.role == "main":
-            rows.append((n.name, "(main node)", "-", n.group or "-", "-", "-", n.label))
+            rows.append((n.name, T("(main node)", "(메인 서버)"), "-", n.group or "-", "-", "-", n.label))
         else:
-            rows.append((n.name, n.address, str(n.ssh_port), n.group or "-", "yes" if n.mac else "-",
+            rows.append((n.name, n.address, str(n.ssh_port), n.group or "-", T("yes", "설정됨") if n.mac else "-",
                          n.bmc_address or "-", n.label))
-    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    widths = [max(width(r[i]) for r in rows) for i in range(len(rows[0]))]
     for r in rows:
-        print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+        print("  ".join(c + " " * (w - width(c)) for c, w in zip(r, widths)).rstrip())
 
 
 def restart():
+    sys.stdout.flush()
     r = subprocess.run(["systemctl", "restart", "srvmon-helper.service", "srvmon.service"])
     if r.returncode:
-        raise Failure("the services did not restart; see: journalctl -u srvmon -u srvmon-helper -n 50")
-    print("Services restarted (open web sessions must log in again).")
+        raise Failure(T("the services did not restart; see: journalctl -u srvmon -u srvmon-helper -n 50",
+                        "srvmon을 다시 시작하지 못했습니다. 이유 보기: sudo journalctl -u srvmon -u srvmon-helper -n 50"))
+    print(T("Services restarted (open web sessions must log in again).",
+            "srvmon을 다시 시작했습니다. 열려 있던 웹 화면은 다시 로그인해야 합니다."))
 
 
 def cmd_restart(args):
@@ -299,7 +901,12 @@ def cmd_check(args):
     need_root()     # it reads the files as root, then drops to the service user by itself
     os.chdir(APP)
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-    os.execv("/usr/bin/python3", ["python3", "-s", "-m", "srvmon", "check", "--config", CONF])
+    sys.stdout.flush()
+    r = subprocess.run(["/usr/bin/python3", "-s", "-m", "srvmon", "check", "--config", CONF])
+    if r.returncode and len(load().nodes) > 1:
+        print(T("To finish a server that is not connected yet:  sudo %s add-node",
+                "SSH 칸이 NO인 서버는 아직 연결되지 않은 것입니다. 연결을 마저 하려면:  sudo %s add-node") % SELF)
+    return r.returncode
 
 
 def cmd_pubkey(args):
@@ -309,11 +916,16 @@ def cmd_pubkey(args):
 
 def main():
     p = argparse.ArgumentParser(prog="srvmonctl", description="Manage srvmon on the main node.")
+    language = argparse.ArgumentParser(add_help=False)
+    for parser in (p, language):
+        parser.add_argument("--lang", choices=("ko", "en"), default=argparse.SUPPRESS,
+                            help="language of the messages (default: from the locale)")
     sub = p.add_subparsers(dest="command", metavar="COMMAND")
 
-    a = sub.add_parser("add-node", help="add a sub node")
-    a.add_argument("name", metavar="NAME", help="name shown on the page, e.g. n01")
-    a.add_argument("address", metavar="ADDRESS", help="IP address or host name")
+    a = sub.add_parser("add-node", parents=[language],
+                       help="add a sub node; without NAME and ADDRESS it asks step by step")
+    a.add_argument("name", metavar="NAME", nargs="?", help="name shown on the page, e.g. n01")
+    a.add_argument("address", metavar="ADDRESS", nargs="?", help="IP address or host name")
     a.add_argument("--ssh-port", type=int, default=22)
     a.add_argument("--group", help="free text to group nodes on the page")
     a.add_argument("--label", help="longer name shown on the page")
@@ -327,32 +939,42 @@ def main():
     a.add_argument("--no-restart", action="store_true")
     a.set_defaults(func=cmd_add_node)
 
-    a = sub.add_parser("remove-node", help="remove a sub node")
+    a = sub.add_parser("remove-node", parents=[language], help="remove a sub node")
     a.add_argument("name", metavar="NAME")
     a.add_argument("--no-restart", action="store_true")
     a.set_defaults(func=cmd_remove_node)
 
-    sub.add_parser("list", help="show all nodes").set_defaults(func=cmd_list)
-    sub.add_parser("check", help="check the configuration and the installation").set_defaults(func=cmd_check)
-    sub.add_parser("restart", help="restart the services after a change").set_defaults(func=cmd_restart)
-    sub.add_parser("pubkey", help="print the public key for the sub nodes").set_defaults(func=cmd_pubkey)
-    a = sub.add_parser("bundle", help="write the script that prepares a sub node")
+    sub.add_parser("list", parents=[language], help="show all nodes") \
+       .set_defaults(func=cmd_list)
+    sub.add_parser("check", parents=[language], help="check the configuration and the installation") \
+       .set_defaults(func=cmd_check)
+    sub.add_parser("restart", parents=[language], help="restart the services after a change") \
+       .set_defaults(func=cmd_restart)
+    sub.add_parser("pubkey", parents=[language], help="print the public key for the sub nodes") \
+       .set_defaults(func=cmd_pubkey)
+    a = sub.add_parser("bundle", parents=[language], help="write the script that prepares a sub node")
     a.add_argument("file", nargs="?", metavar="FILE", help="default: %s" % BUNDLE)
     a.set_defaults(func=cmd_bundle)
 
     args = p.parse_args()
+    choose_language(getattr(args, "lang", None))
+    if args.command == "add-node" and not args.address:
+        if args.yes or args.no_restart or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            p.error("add-node needs NAME and ADDRESS (it asks for them only on a terminal, without --yes "
+                    "and --no-restart)")
+        args.func = cmd_guided
     if not args.command:
         p.print_help()
         return 2
     try:
-        args.func(args)
+        return args.func(args) or 0
     except (Failure, OSError) as e:
-        print("ERROR: %s" % e, file=sys.stderr)
+        sys.stdout.flush()
+        print(T("ERROR: %s", "오류: %s") % e, file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("\nstopped", file=sys.stderr)
+        print(T("\nstopped", "\n멈췄습니다."), file=sys.stderr)
         return 130
-    return 0
 
 
 if __name__ == "__main__":

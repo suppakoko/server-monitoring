@@ -1,4 +1,5 @@
 """HTTPS server: routing, sessions, static files. Runs unprivileged."""
+import ipaddress
 import json
 import os
 import re
@@ -11,7 +12,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__, audit, auth, power
+from . import __version__, audit, auth, history, power
 
 MAX_BODY = 64 * 1024
 MAX_CONNECTIONS = 256
@@ -20,6 +21,7 @@ REQUEST_SECONDS = 20        # TLS handshake + headers + body, in total (idle kee
 REPLY_SECONDS = 60
 COOKIE = "srvmon_session"
 RANGES = ("1h", "24h", "7d", "30d")
+REPORT_RANGES = RANGES + history.MONTHS
 HOST_RE = re.compile(r"(\[[0-9A-Fa-f:.]{2,45}\]|[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,252}))(:[0-9]{1,5})?\Z")
 TYPES = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
          ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
@@ -63,6 +65,19 @@ def static_files(root=None):
     return found
 
 
+def _is_loopback(address):
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return address.lower() in ("localhost", "localhost.localdomain")
+
+
+def host_name(hosts):
+    """The address the browser used, from its Host header(s): no port, no IPv6 brackets. "" if unusable."""
+    found = HOST_RE.match(hosts[0]) if len(hosts) == 1 else None
+    return found.group(1).strip("[]") if found else ""
+
+
 def _account_exists(name):
     import pwd
     try:
@@ -87,7 +102,7 @@ class App(object):
         self.sessions = auth.SessionStore(cfg.session_minutes)
         self.throttle = auth.Throttle(cfg.max_failures, cfg.lockout_minutes)
         self.static = static_files(static_root)
-        self.get_routes = {"/api/me": self.me, "/api/nodes": self.nodes, "/api/history": self.get_history,
+        self.get_routes = {"/api/nodes": self.nodes, "/api/history": self.get_history,
                            "/api/report": self.report, "/api/jobs": self.jobs, "/api/audit": self.audit}
         self.post_routes = {"/api/logout": self.logout, "/api/power": self.power}
 
@@ -139,9 +154,11 @@ class App(object):
 
     # -- GET
 
-    def me(self, session, query):
+    def me(self, session, host):
+        main = self.cfg.main
         return {"user": session.user, "admin": session.admin, "csrf": session.csrf,
-                "site": self.cfg.site, "version": __version__}
+                "site": self.cfg.site, "version": __version__, "contact": self.cfg.contact,
+                "main_name": main.name, "main_address": host if _is_loopback(main.address) else main.address}
 
     def nodes(self, session, query):
         return {"time": time.time(), "interval": self.cfg.interval, "nodes": self.collector.snapshot()}
@@ -153,19 +170,25 @@ class App(object):
         return node
 
     @staticmethod
-    def range_of(query):
+    def range_of(query, allowed):
         value = query.get("range", ["24h"])[0]
-        if value not in RANGES:
-            raise ApiError(400, "bad_request", "range must be one of " + ", ".join(RANGES))
+        if value not in allowed:
+            raise ApiError(400, "bad_request", "range must be one of " + ", ".join(allowed))
         return value
 
     def get_history(self, session, query):
         node = self.node(query.get("node", [""])[0])
-        return {"points": self.history.series(node.name, self.range_of(query))}
+        return {"points": self.history.series(node.name, self.range_of(query, RANGES))}
 
     def report(self, session, query):
-        span = self.range_of(query)
-        return {"nodes": self.history.report(span), "users": self.history.users(span)}
+        name, now = self.range_of(query, REPORT_RANGES), int(time.time())
+        start, end = history.span(name, now)
+        out = {"from": start, "to": end, "nodes": self.history.report(name, now),
+               "users": self.history.users(name, now)}
+        first = self.history.first()
+        if first is None or first - start >= history.MINUTE:
+            out["data_from"] = first        # the range is incomplete; null = nothing recorded yet
+        return out
 
     def jobs(self, session, query):
         return self.list_jobs(self.cfg)
@@ -353,6 +376,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.static(url.path)
         session = self.session()
         self.server.set_deadline(self.connection, None)
+        if url.path == "/api/me":
+            return self.reply_json(200, app.me(session, host_name(self.headers.get_all("Host") or [])))
         route = app.get_routes.get(url.path)
         if route:
             return self.reply_json(200, route(session, parse_qs(url.query)))
@@ -592,7 +617,7 @@ class Server(object):
 
 
 def main(cfg):
-    from . import collector, history, jobs
+    from . import collector, jobs
     store = history.History(os.path.join(cfg.data_dir, "history.db"), cfg.retention_days)
     poller = collector.Collector(cfg, store)
     server = Server(cfg, App(cfg, poller, store, jobs.list_jobs))

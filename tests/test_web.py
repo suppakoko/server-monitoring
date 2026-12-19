@@ -48,10 +48,15 @@ class FakeHistory(object):
     def series(self, name, span):
         return [{"t": 1, "cpu": 2}]
 
-    def report(self, span):
+    oldest = 0
+
+    def first(self):
+        return self.oldest
+
+    def report(self, span, now):
         return [{"node": "main"}]
 
-    def users(self, span):
+    def users(self, span, now):
         return [{"user": "ann", "core_hours": 1}]
 
 
@@ -200,6 +205,40 @@ class WebCase(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/nodes/%2e%2e/processes")[0], 404)
         self.assertEqual(self.call("POST", "/api/logout")[0], 200)
         self.assertEqual(self.call("GET", "/api/me")[0], 401)
+
+    def test_me_contact_and_main_address(self):
+        status, data = self.call("GET", "/api/me")
+        self.assertEqual(set(data), {"error", "message", "site"})           # nothing more before login
+        self.login("ann")
+
+        def me(host="127.0.0.1"):
+            data = self.call("GET", "/api/me", headers={"Host": host})[1]
+            return data["contact"], data["main_name"], data["main_address"]
+        self.assertEqual(me(), ("", "main", "127.0.0.1"))
+        self.cfg.contact = "Helpdesk, 내선 1234"
+        for host, want in (("192.0.2.5:8443", "192.0.2.5"), ("mon.example.org", "mon.example.org"),
+                           ("[2001:db8::5]:8443", "2001:db8::5"), ("a b", ""), ("<script>", "")):
+            self.assertEqual(me(host), ("Helpdesk, 내선 1234", "main", want))
+        for address, want in (("192.0.2.1", "192.0.2.1"), ("head.example.org", "head.example.org"),
+                              ("127.0.1.1", "192.0.2.5"), ("localhost", "192.0.2.5")):
+            self.cfg.main.address = address
+            self.assertEqual(me("192.0.2.5:8443")[2], want)
+
+    def test_report_span(self):
+        self.login("ann")
+        status, data = self.call("GET", "/api/report?range=24h")
+        self.assertEqual((status, data["to"] - data["from"]), (200, 86400))
+        self.assertNotIn("data_from", data)
+        for name in ("this_month", "last_month"):
+            status, data = self.call("GET", "/api/report?range=" + name)
+            self.assertEqual((status, time.localtime(data["from"])[2:5]), (200, (1, 0, 0)))
+            self.assertEqual(self.call("GET", "/api/history?node=n01&range=" + name)[0], 400)
+        start = data["from"]
+        for oldest, want in ((start - 1, False), (start + 59, False), (start + 60, True), (None, True)):
+            self.app.history.oldest = oldest
+            data = self.call("GET", "/api/report?range=last_month")[1]
+            self.assertEqual("data_from" in data, want)
+            self.assertEqual(data.get("data_from"), oldest if want else None)
 
     def test_new_session_at_login(self):
         self.cookie = "srvmon_session=chosen-by-attacker"

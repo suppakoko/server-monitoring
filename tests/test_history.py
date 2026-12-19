@@ -1,13 +1,15 @@
+import calendar
 import json
 import os
 import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from srvmon.history import History  # noqa: E402
+from srvmon.history import History, span  # noqa: E402
 
 T0 = 1700000000 // 3600 * 3600
 
@@ -184,6 +186,17 @@ class HistoryTest(unittest.TestCase):
         self.h.close()
         self.assertEqual(self.h._query("SELECT core_seconds FROM user_cpu", ()), [(12.0,)])
 
+    def test_first_and_month_edges(self):
+        self.assertIsNone(self.h.first())
+        start, end = span("last_month", T0)
+        for t in (start - 60, start, end - 60, end):
+            self.h.add(t, "n01", metrics(users={"amy": 3600.0}))
+        self.h.close()
+        self.assertEqual(self.h.first(), start - 60)
+        self.assertEqual(self.h.report("last_month", now=T0)[0]["samples"], 2)
+        self.assertEqual(self.h.users("last_month", now=T0)[0]["core_hours"], 2.0)
+        self.assertEqual(self.h.report("this_month", now=T0)[0]["samples"], 1)
+
     def test_bad_range(self):
         for call in (lambda: self.h.series("n01", "2h"), lambda: self.h.report("x"), lambda: self.h.users("x")):
             self.assertRaises(ValueError, call)
@@ -212,6 +225,64 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(errors, [])
         total = other.users("24h", now=T0 + 3600)[0]["core_hours"]
         self.assertEqual(total, round(8 * 120 / 3600.0, 2))
+
+
+class SpanTest(unittest.TestCase):
+    """POSIX zone rules, so that the result does not depend on the installed time zone files."""
+
+    def zone(self, tz):
+        os.environ["TZ"] = tz
+        time.tzset()
+
+    def setUp(self):
+        old = os.environ.get("TZ")
+
+        def restore():
+            os.environ.pop("TZ", None)
+            if old is not None:
+                os.environ["TZ"] = old
+            time.tzset()
+        self.addCleanup(restore)
+
+    @staticmethod
+    def utc(*when):
+        return calendar.timegm(when + (0,) * (6 - len(when)))
+
+    def check(self, name, now, start, end):
+        self.assertEqual(span(name, now), (start, end))
+
+    def test_rolling(self):
+        self.check("24h", 1000000.7, 1000000 - 86400, 1000000)
+        self.assertRaises(ValueError, span, "next_month", 0)
+
+    def test_year_end_is_local(self):
+        self.zone("KST-9")
+        new_year = self.utc(2026, 12, 31, 15)           # 2027-01-01 00:00 there
+        self.check("last_month", new_year, self.utc(2026, 11, 30, 15), new_year)
+        self.check("this_month", new_year, new_year, new_year)
+        self.check("this_month", new_year - 1, self.utc(2026, 11, 30, 15), new_year - 1)
+        self.check("last_month", new_year - 1, self.utc(2026, 10, 31, 15), self.utc(2026, 11, 30, 15))
+
+    def test_leap_february(self):
+        self.zone("UTC0")
+        self.check("last_month", self.utc(2028, 3, 31, 12), self.utc(2028, 2, 1), self.utc(2028, 3, 1))
+
+    def test_month_with_a_clock_change(self):
+        self.zone("EST5EDT,M3.2.0,M11.1.0")
+        start, end = self.utc(2026, 3, 1, 5), self.utc(2026, 4, 1, 4)
+        self.assertEqual(end - start, 31 * 86400 - 3600)
+        self.check("last_month", self.utc(2026, 4, 10), start, end)
+        self.check("this_month", self.utc(2026, 3, 20), start, self.utc(2026, 3, 20))
+        self.check("last_month", self.utc(2026, 12, 5), self.utc(2026, 11, 1, 4), self.utc(2026, 12, 1, 5))
+
+    def test_clock_change_at_midnight_of_the_first(self):
+        now = self.utc(2026, 3, 9)                      # 1 March and 1 November 2026 are Sundays
+        self.zone("AAA3BBB,M3.1.0/0,M11.1.0/0")         # 00:00 does not exist on 1 March
+        self.check("this_month", now, self.utc(2026, 3, 1, 3), now)
+        now = self.utc(2026, 11, 9)                     # 00:00 goes back to 23:00 on 31 October
+        self.check("this_month", now, self.utc(2026, 11, 1, 3), now)
+        self.zone("AAA5BBB,M3.1.0/0,M11.1.0/1")         # 00:00 comes twice on 1 November: the first counts
+        self.check("this_month", now, self.utc(2026, 11, 1, 4), now)
 
 
 if __name__ == "__main__":

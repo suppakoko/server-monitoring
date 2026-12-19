@@ -1,6 +1,6 @@
 # srvmon — 여러 대의 서버를 웹에서 보고, 켜고 끄는 프로그램
 
-[English](README.en.md) · [자세한 설치 설명서](docs/INSTALL.ko.md) · [내부 구조(영문)](docs/ARCHITECTURE.md)
+[English](README.en.md) · [서버 추가 안내](docs/ADD_SERVER.ko.md) · [자세한 설치 설명서](docs/INSTALL.ko.md) · [내부 구조(영문)](docs/ARCHITECTURE.md)
 
 연구실 서버처럼 **메인노드 1대와 그 아래 묶인 서버 여러 대**를 웹 화면 하나로 관리합니다.
 
@@ -53,36 +53,24 @@ openssl x509 -in /etc/srvmon/tls/cert.pem -noout -fingerprint -sha256
 - **관리자 권한**(전원, 프로그램 끝내기, 기록 보기)은 `wheel` 또는 `sudo` 그룹 사용자에게만 있습니다(`admin_groups`).
 - `root`, 잠기거나 만료된 계정, 로그인 셸이 `nologin`인 계정은 거부합니다.
 
-## 2. 하부 노드 추가
+## 2. 서버 추가 (하부 노드)
 
-메인노드에서 실행합니다.
-
-```sh
-sudo /usr/local/bin/srvmonctl add-node n01 192.0.2.11
-```
-
-1. 그 서버의 **지문**(서버마다 다른 고유 번호)을 보여 줍니다. 내 서버가 맞는지 확인하고 `yes`를 입력합니다.
-2. 이어서 실행할 명령 두 줄이 나옵니다. 그대로 실행하면 하부 노드 준비가 끝납니다(그 서버에 sudo 권한이 있는 본인 계정 필요).
+메인 서버에서 이 명령 하나만 실행하면, 물어보는 대로 답하면서 연결까지 끝낼 수 있습니다. 연결할 서버의 **주소**와, 그 서버에서 **sudo(관리자 권한)를 쓸 수 있는 본인 계정**만 준비하세요.
 
 ```sh
-scp /opt/srvmon/node-setup.sh 192.0.2.11:node-setup.sh
-ssh -t 192.0.2.11 sudo sh ./node-setup.sh
+sudo /usr/local/bin/srvmonctl add-node
 ```
 
-3. 확인합니다.
-
-```sh
-sudo /usr/local/bin/srvmonctl check
-```
-
-`node-setup.sh`는 하부 노드에 `srvmon` 계정을 만들고, 메인노드의 열쇠(SSH 공개키)를 등록하고, 종료·재시작·프로그램 끝내기만 할 수 있는 작은 프로그램 하나를 sudo로 허용합니다. 계속 떠 있는 프로그램은 설치하지 않습니다.
+처음이라면 **[서버 추가 안내](docs/ADD_SERVER.ko.md)** 에서 실제 화면을 보며 따라 하세요. 켜기 기능 나중에 붙이기, 여러 대 추가하기, 문제 해결도 거기에 있습니다.
 
 | 하고 싶은 일 | 명령 |
 |---|---|
-| 보기만 하고 종료 권한은 주지 않기 | 하부 노드에서 `sudo sh ./node-setup.sh --monitor-only` |
-| 메인노드 주소에서 온 접속만 받기 | 하부 노드에서 `sudo sh ./node-setup.sh --from 192.0.2.10` |
-| 하부 노드에서 전부 되돌리기 | 하부 노드에서 `sudo sh ./node-setup.sh --remove` |
-| 목록 보기 / 빼기 | `sudo /usr/local/bin/srvmonctl list` / `... remove-node n01` |
+| 잘 연결됐는지 점검 | `sudo /usr/local/bin/srvmonctl check` |
+| 등록된 서버 목록 | `sudo /usr/local/bin/srvmonctl list` |
+| 목록에서 빼기 | `sudo /usr/local/bin/srvmonctl remove-node n01` |
+| 질문 없이 한 줄로 추가 | `sudo /usr/local/bin/srvmonctl add-node n01 192.0.2.11` ([옵션](docs/INSTALL.ko.md#add-node-옵션)) |
+
+연결할 때 그 서버에 `srvmon` 전용 계정을 만들고, 메인 서버의 열쇠(SSH 공개키)를 등록하고, 종료·재시작·프로그램 끝내기만 할 수 있는 작은 프로그램 하나를 sudo로 허용합니다. "상태 보기만"을 고르면 마지막 것은 빠집니다. 계속 떠 있는 프로그램은 설치하지 않습니다.
 
 > RHEL 계열에서는 `sudo srvmonctl`이 "명령을 찾을 수 없음"으로 나올 수 있어 전체 경로를 적었습니다.
 
@@ -90,7 +78,7 @@ sudo /usr/local/bin/srvmonctl check
 
 | 하고 싶은 일 | 필요한 것 |
 |---|---|
-| **종료, 재시작** | 위의 `node-setup.sh`만 실행하면 됩니다 |
+| **종료, 재시작** | 서버를 추가할 때 "종료·재시작"까지 허용하면 됩니다 |
 | **켜기** | IPMI 또는 Wake-on-LAN |
 | **강제 끄기, 강제 재시작** (멈춘 서버용) | IPMI |
 
@@ -128,7 +116,7 @@ WOL은 답장이 없는 방식입니다. 화면에 "보냈음"이라고 나와�
 - 웹 프로그램은 **관리자(root) 권한 없이** 돕니다. 비밀번호 확인, 메인노드에서 프로그램 끝내기, 메인노드 종료만 별도의 작은 root 프로그램이 맡습니다.
 - 비밀번호는 저장하지 않습니다. 확인은 Linux의 로그인 기능(PAM)에 맡깁니다. 여러 번 틀리면 잠시 막습니다.
 - 전원 조작 때마다 비밀번호를 다시 묻고, 메인노드가 포함되면 이름까지 입력해야 합니다.
-- 로그인, 전원 조작, 프로그램 끝내기는 누가 언제 했는지 남습니다(화면의 "기록").
+- 로그인, 전원 조작, 프로그램 끝내기는 누가 언제 했는지 남습니다(화면의 "활동 기록").
 - 로그인한 사람은 관리자가 아니어도 **모든 노드의 프로그램 목록과 사용자 이름**을 볼 수 있습니다. 곤란하면 `allow_groups`로 좁히세요.
 - IPMI 비밀번호는 `/etc/srvmon/srvmon.conf`에 그대로 적힙니다(root와 srvmon만 읽을 수 있음). 다른 곳에서 쓰는 비밀번호를 넣지 마세요.
 - 메인노드를 빼앗기면 하부 노드를 끌 수 있는 열쇠도 넘어갑니다. **인터넷에 직접 공개하지 말고** 내부망이나 VPN 안에서 쓰세요.
@@ -153,7 +141,7 @@ sudo journalctl -u srvmon -u srvmon-helper -n 50
 | 전원 버튼을 쓸 수 없음 | 계정이 `wheel`이나 `sudo` 그룹인지(`id 계정`). 그룹을 바꿨으면 다시 로그인 |
 | 노드가 "응답 없음" | `srvmonctl check`에 나오는 이유. 세 번 연속 실패하면 "응답 없음"이 되므로 30초쯤 걸림 |
 | "SSH host key has changed" | 서버를 다시 설치했다면 정상. `remove-node` 뒤 `add-node`를 다시 실행. 그런 일이 없었다면 다른 컴퓨터가 흉내 내는 것일 수 있으니 먼저 확인 |
-| "sudo rule … is missing" | 하부 노드에서 `node-setup.sh`를 `--monitor-only` 없이 다시 실행 |
+| "sudo rule … is missing" | "상태 보기만"으로 추가한 서버. [종료 권한 바꾸기](docs/ADD_SERVER.ko.md#종료-권한-바꾸기) 참고 |
 | 강제 끄기가 안 보임 | 메인노드에 `ipmitool`이 있는지, 노드에 `bmc_address`가 적혀 있는지 |
 | GPU가 안 보임 | 그 노드에서 `nvidia-smi`가 되는지. NVIDIA GPU만 지원 |
 | 처음 몇 초 동안 수치가 `–` | 정상. 사용률은 두 번 재야 계산됨. 모르는 값은 0이 아니라 `–`로 표시 |
@@ -166,7 +154,7 @@ sudo ./uninstall.sh                              # 삭제: 설정과 기록은 �
 sudo ./uninstall.sh --purge                      # 설정·기록·계정까지 모두 삭제
 ```
 
-메인노드에서 지워도 하부 노드에는 계정과 열쇠가 남습니다. 각 노드에서 `sudo sh ./node-setup.sh --remove`를 실행하세요.
+메인노드에서 지워도 하부 노드에는 계정과 열쇠가 남습니다. 삭제하기 **전에** `remove-node`로 한 대씩 빼면서 화면에 나오는 두 줄을 실행하면 그것까지 지워집니다.
 
 ## 7. 어디서 시험했나
 

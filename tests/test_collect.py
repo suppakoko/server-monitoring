@@ -641,5 +641,13 @@ class CollectorTest(unittest.TestCase):
             self.assertEqual(status.call_count, 1)
 
 
+class SystemAccounts(unittest.TestCase):
+    def test_people_and_services_are_told_apart_by_uid(self):
+        lines = ["1 0 root 5 1 1 S init", "2 979 websvc 5 1 1 S app", "3 1000 alice 5 1 1 S job",
+                 "4 65534 nobody 5 1 1 S x", "5 7474 7474 5 1 1 S db"]
+        procs, _ = parser._parse_proc(lines)
+        self.assertEqual([p["system"] for p in procs.values()], [True, True, False, True, True])
+
+
 if __name__ == "__main__":
     unittest.main()

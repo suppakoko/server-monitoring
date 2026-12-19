@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Mock API for looking at and testing the web pages. Standard library only, made-up data, never used in production.
 
-    python3 tests/mock_server.py [--port 18080] [--hostile] [--no-scheduler] [--subs 24]
+    python3 tests/mock_server.py [--scene cluster|healthy|one|one-warn|rebuild] [--no-scheduler] [--port 18080] ...
 
-Accounts: admin/admin (administrator), user1/user1 (read only). Plain HTTP on 127.0.0.1 only.
+Scenes: cluster = 25 servers with all kinds of trouble, healthy = 25 without, one = a single server,
+one-warn = a single server whose disk is 86 % full, rebuild = 3 servers, one rebuilding its RAID.
+Accounts: admin/admin (administrator), user1/user1 (ordinary user). Plain HTTP on 127.0.0.1 only.
+Power commands change the servers' state after a few seconds. `kill -USR1 PID` acts like `srvmonctl add-node`:
+one more server, and everybody is signed out.
 """
 import argparse
 import json
@@ -11,6 +15,7 @@ import math
 import os
 import random
 import secrets
+import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -20,20 +25,181 @@ from urllib.parse import parse_qs, unquote, urlsplit
 STATIC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "srvmon", "static")
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
          ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
-CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+CSP = "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
 ACCOUNTS = {"admin": ("admin", True), "user1": ("user1", False)}
 RANGES = {"1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000}
-USERS = ["user1", "user2", "user3", "user4", "user5"]
 GIB = 1024 ** 3
 START = time.time()
+BOOT_SECONDS = 12          # a simulated server needs this long to start
 
 args = None
 lock = threading.Lock()
-sessions = {}
-failures = {}
-audit = []
-power = {}       # name -> on|off
-killed = set()   # (node, pid)
+sessions, failures, audit, killed = {}, {}, [], set()
+servers = []
+
+
+class Server(object):
+    """One made-up server. `work` is the single source of its CPU, memory, GPU, process and job numbers:
+    (user, program, cores, memory GiB, number of GPUs, job name or None)."""
+
+    def __init__(self, name, group, ncpu, mem, gpus=0, work=(), **trouble):
+        self.name, self.group, self.ncpu, self.mem, self.gpus = name, group, ncpu, mem, gpus
+        self.work, self.trouble = list(work), trouble
+        self.main = not servers
+        self.boot = START - 86400 * (3 + len(servers))
+        self.address = "192.0.2.%d" % (10 + len(servers))
+        self.off_at = START - 9000 if trouble.get("off") else None      # when it stopped answering
+        self.on_at = None                                               # when it will answer (again)
+        self.ipmi = not self.main and not trouble.get("no_ipmi")
+
+    def state(self, now):
+        if self.trouble.get("setup"):
+            return "down"
+        if self.trouble.get("silent") and self.off_at is None:
+            self.off_at = START - 1500
+        if self.on_at is not None and now >= self.on_at:
+            self.boot, self.off_at, self.on_at, self.work = self.on_at - 5, None, None, []
+            self.trouble.pop("off", None), self.trouble.pop("silent", None)
+        return "up" if self.off_at is None or now < self.off_at else "down"
+
+    def power_on(self, now):
+        return self.state(now) == "up" or bool(self.trouble.get("silent")) or self.on_at is not None
+
+    def act(self, action, now):
+        if action in ("shutdown", "off"):
+            self.off_at, self.on_at = now + (4 if action == "shutdown" else 1), None
+            self.trouble.pop("silent", None)
+        elif action in ("reboot", "reset"):
+            self.off_at, self.on_at = now + 3, now + 3 + BOOT_SECONDS
+        elif action == "on":
+            self.on_at = now + BOOT_SECONDS
+
+
+def build():
+    servers[:] = []
+    add = lambda *a, **k: servers.append(Server(*a, **k))
+    if args.scene in ("one", "one-warn"):
+        add("main", "", 64, 503, 4, [("user2", "python3", 13.2, 61, 1, None), ("user1", "jupyter-lab", .4, 6, 0, None), ("user3", "bash", 0, .1, 0, None)], disk=86 if args.scene == "one-warn" else 41)
+        return
+    if args.scene == "rebuild":
+        add("main", "", 16, 64, 0, [("user1", "bash", 0, .2, 0, None)])
+        add("n01", "cpu", 32, 192, 0, [("user2", "gmx_mpi", 24, 40, 0, "md_run_a"), ("user3", "Rscript", 3, 18, 0, None)], raid="rebuilding")
+        add("n02", "cpu", 32, 192)
+        return
+    bad = args.scene == "cluster"
+    add("main", "", 16, 64, 0, [("user1", "bash", .1, .3, 0, None), ("user2", "vim", 0, .1, 0, None)], **({"raid": "degraded"} if bad else {}))
+    plan = [("user2", "gmx_mpi", 31, 22, 0, "md_run_a"), ("user4", "vasp_std", 30, 95, 0, "relax_cell"), ("user3", "Rscript", 6, 150, 0, None), None, ("user5", "bwa", 14, 28, 0, "align_reads"), None, ("user1", "python3", 9, 30, 0, "my_analysis")]
+    for i in range(1, args.subs + 1):
+        gpu, big = i > args.subs - 6, args.subs - 8 < i <= args.subs - 6
+        if gpu:
+            used = (i * 3) % 5
+            work = [("user%d" % (1 + i % 5), "python3", 4.0 * used, 20 * used, used, "train-model")] if used else []
+        else:
+            p = plan[(i - 1) % 7]
+            work = [p] if p else []
+        trouble = {}
+        if bad:
+            trouble = {3: {"hot": 91, "service": True}, 5: {"no_ipmi": True}, 6: {"no_ipmi": True, "mac": True}, 9: {"off": True}, 11: {"service": True}, 12: {"raid": "rebuilding", "disk": 91}, 14: {"setup": True}, 17: {"silent": True}, args.subs: {"scratch": 97}}.get(i, {})
+        add("n%02d" % i, "gpu" if gpu else "bigmem" if big else "cpu", 64 if gpu else 96 if big else 32, 512 if gpu else 1024 if big else 192, 4 if gpu else 0, work, **trouble)
+
+
+def find(name):
+    return next((s for s in servers if s.name == name), None)
+
+
+def wobble(seed, now, amount):
+    r = random.Random(str(seed))
+    return 1 + amount * math.sin(now / (20 + r.random() * 30) + r.random() * 6.28)
+
+
+def log(user, ip, action, target, result, t=None):
+    audit.insert(0, {"time": int(t or time.time()), "user": user, "ip": ip, "action": action, "target": target, "result": result})
+    del audit[200:]
+
+
+def processes(s, now):
+    out, add = [], lambda pid, user, comm, cores, mem: (s.name, pid) in killed or out.append(
+        {"pid": pid, "user": user, "system": user in ("root", "dbus", "chrony", "srvmon"), "start": 1000 + pid, "cpu": round(100 * cores, 1), "mem": round(100 * mem / s.mem, 1), "rss": int(mem * GIB), "state": "R" if cores > .5 else "S", "comm": comm})
+    if s.state(now) != "up":
+        return []
+    for pid, (user, comm, cores, mem) in enumerate([("root", "systemd", 0, .01), ("root", "sshd", 0, .01), ("root", "kworker/0:1", .02, 0), ("dbus", "dbus-broker", 0, .01), ("chrony", "chronyd", 0, .01), ("root", "systemd-journald", .01, .2), ("srvmon", "python3", .03, .04) if s.main else ("root", "crond", 0, .01)]):
+        add([1, 812, 33, 840, 851, 702, 1204][pid], user, comm, cores, mem)
+    pid = 5000
+    for user, comm, cores, mem, gpus, job in s.work:
+        parts = 4 if cores >= 4 else 1
+        for k in range(parts):
+            pid += 37
+            add(pid, user, comm, cores / parts * wobble((s.name, pid), now, .04), mem / parts)
+        for extra in ("sshd", "bash"):
+            pid += 11
+            add(pid, user, extra, 0, .01)
+    if args.hostile and s.main:
+        add(7001, "<b onmouseover=alert(1)>x</b>", "=cmd|' /C calc'!A0", .5, 1)
+    return out
+
+
+def node_json(s, now):
+    state, main = s.state(now), s.main
+    seen = None if s.trouble.get("setup") else now - 2 if state == "up" else s.off_at
+    status = "on" if state == "up" else "unknown" if not s.ipmi or s.trouble.get("setup") else "on" if s.power_on(now) else "off"
+    node = {"name": s.name, "label": s.name, "role": "main" if main else "sub", "group": s.group, "address": s.address, "state": state, "error": None, "last_seen": seen,
+            "power": {"status": status, "on": s.ipmi or bool(s.trouble.get("mac")), "shutdown": not main or args.main_power, "reboot": not main or args.main_power, "off": s.ipmi, "reset": s.ipmi},
+            "system": {"os": None, "kernel": None, "cpu_model": None, "ncpu": None, "uptime": None}, "load": None, "cpu": {"pct": None, "iowait": None, "cores": []},
+            "mem": {"pct": None, "total": None, "used": None, "swap_total": None, "swap_used": None}, "net": {"pct": None, "rx": None, "tx": None, "ifaces": []}, "io": {"read": None, "write": None},
+            "fs": [], "gpus": [], "temp": None, "temps": [], "raid": [], "users": [], "failed_units": [], "jobs": None if args.no_scheduler else sum(1 for w in s.work if w[5]), "alerts": []}
+    al = node["alerts"]
+    if state != "up":
+        node["error"] = "SSH login was refused; the monitoring key is not installed on the node" if s.trouble.get("setup") else "No answer from the node (timeout)"
+        al.append({"level": "crit", "text": "Node is down: " + node["error"]})
+        return node
+    ps = processes(s, now)
+    used = sum(p["cpu"] for p in ps) / 100
+    mem = 4 + sum(p["rss"] for p in ps) / GIB
+    pct = min(100.0, 100 * used / s.ncpu)
+    rnd = random.Random("%s%d" % (s.name, now // 5))
+    full, cores = int(used), []
+    for c in range(s.ncpu):
+        cores.append(round(rnd.uniform(93, 100) if c < full else rnd.uniform(0, 4), 1))
+    temp = s.trouble.get("hot") or round(36 + pct * .3)
+    home = 78.3 if args.scene != "healthy" else 52.0
+    net = 2e7 * wobble(s.name + "n", now, .8)
+    disk = s.trouble.get("disk", 31)
+    fs = lambda mount, dev, kind, gib, p: {"mount": mount, "device": dev, "type": kind, "total": int(gib * GIB), "used": int(gib * GIB * p / 100), "pct": float(p)}
+    node["fs"] = [fs("/", "/dev/sda2", "xfs", 447, disk if len(servers) > 1 else 56), fs("/boot", "/dev/sda1", "xfs", 1, 44)]
+    if len(servers) == 1:
+        node["fs"] += [fs("/home", "/dev/mapper/vg-home", "xfs", 22300, 72), fs("/data", "/dev/sdb1", "ext4", 7000, disk)]
+    else:
+        node["fs"].append(fs("/home", "/dev/md0" if main else "main:/home", "xfs" if main else "nfs4", 43 * 1024, home))
+    if s.gpus and len(servers) > 1:
+        node["fs"].append(fs("/scratch", "/dev/nvme0n1p1", "xfs", 3500, s.trouble.get("scratch", 33)))
+    busy = sum(w[4] for w in s.work)
+    for g in range(s.gpus):
+        on = g < busy
+        node["gpus"].append({"index": g, "name": "GPU Model A 24GB", "util": round(88 * wobble((s.name, g), now, .1)) if on else 0, "mem_used": int((19 if on else .01) * GIB), "mem_total": 24 * GIB, "temp": 71 if on else 34, "power": 251.0 if on else 18.0})
+    swap = 0 if s.group == "bigmem" else 16 * GIB
+    node.update({
+        "system": {"os": "Rocky Linux 9.5", "kernel": "5.14.0-503.el9.x86_64", "cpu_model": "Example CPU 8352 @ 2.60GHz", "ncpu": s.ncpu, "uptime": int(now - 2 - s.boot)},
+        "load": [round(used, 2), round(used * .98, 2), round(used * .95, 2)], "cpu": {"pct": round(pct, 1), "iowait": .4, "cores": cores},
+        "mem": {"pct": round(100 * mem / s.mem, 1), "total": s.mem * GIB, "used": int(mem * GIB), "swap_total": swap, "swap_used": int(swap * .02)},
+        "net": {"pct": round(net / 1.25e8 * 100, 1), "rx": net * .7, "tx": net * .3, "ifaces": [{"name": "eno1", "rx": net * .7, "tx": net * .3, "speed": 1000}]},
+        "io": {"read": 3e6 * wobble(s.name + "i", now, .9), "write": 1e6}, "temp": float(temp), "temps": [{"label": "CPU 0", "c": float(temp)}, {"label": "CPU 1", "c": temp - 3.0}, {"label": "NVMe", "c": 39.0}],
+        "raid": [{"name": "md0", "state": s.trouble.get("raid", "ok")}] if main or "raid" in s.trouble else [], "users": sorted({w[0] for w in s.work if not w[5]}),
+        "failed_units": ["example-backup.service"] if s.trouble.get("service") else []})
+    if pct >= 95:
+        al.append({"level": "warn", "text": "CPU use %.0f%%" % pct})
+    if temp >= 85:
+        al.append({"level": "warn", "text": "Temperature %d C" % temp})
+    for f in node["fs"]:
+        if f["pct"] >= 85:
+            al.append({"level": "crit" if f["pct"] >= 95 else "warn", "text": "Disk %s %.0f%% full" % (f["mount"], f["pct"])})
+    for r in node["raid"]:
+        if r["state"] != "ok":
+            al.append({"level": "crit" if r["state"] == "degraded" else "warn", "text": "RAID %s is %s" % (r["name"], r["state"])})
+    if args.hostile and main:
+        al.append({"level": "warn", "text": "<script>alert(2)</script> " + "verylongword" * 12})
+        node["label"] = "a-very-long-server-label-that-has-no-spaces-at-all"
+    al.sort(key=lambda a: a["level"] != "crit")
+    return node
 
 
 def clock(s):
@@ -42,168 +208,75 @@ def clock(s):
     return "%d-%02d:%02d:%02d" % (d, h, m, s) if d else "%d:%02d:%02d" % (h, m, s) if h else "%d:%02d" % (m, s)
 
 
-def wave(seed, t, period, lo, hi):
-    rnd = random.Random(seed)
-    a, b = rnd.random() * 6.28, rnd.random() * 6.28
-    v = 0.5 + 0.35 * math.sin(6.28 * t / period + a) + 0.15 * math.sin(6.28 * t / (period / 7.3) + b)
-    return lo + (hi - lo) * max(0.0, min(1.0, v))
-
-
-def log(user, ip, action, target, result, t=None):
-    audit.insert(0, {"time": t or time.time(), "user": user, "ip": ip, "action": action, "target": target, "result": result})
-    del audit[200:]
-
-
-def names():
-    return ["main"] + ["n%02d" % i for i in range(1, args.subs + 1)]
-
-
-def kind(i):
-    return "main" if i == 0 else "gpu" if i > args.subs - 6 else "bigmem" if i > args.subs - 8 else "cpu"
-
-
-def make_node(i, name, now):
-    grp = kind(i)
-    main = i == 0
-    down = power.get(name) == "off" or i in (9, 17)
-    unknown = i == 14
-    ipmi = not main and i not in (5, 6)
-    node = {
-        "name": name, "label": name, "role": "main" if main else "sub", "group": grp,
-        "address": "192.0.2.%d" % (10 + i), "state": "down" if down else "unknown" if unknown else "up",
-        "error": None, "last_seen": now - 2,
-        "power": {"status": "on" if main or not down else "off", "on": ipmi or i == 5, "shutdown": True, "reboot": True, "off": ipmi, "reset": ipmi},
-        "system": {"os": None, "kernel": None, "cpu_model": None, "ncpu": None, "uptime": None}, "load": None,
-        "cpu": {"pct": None, "iowait": None, "cores": []},
-        "mem": {"pct": None, "total": None, "used": None, "swap_total": None, "swap_used": None},
-        "net": {"pct": None, "rx": None, "tx": None, "ifaces": []}, "io": {"read": None, "write": None}, "fs": [], "gpus": [],
-        "temp": None, "temps": [], "raid": [], "users": [], "failed_units": [], "jobs": None, "alerts": [],
-    }
-    if i == 6:
-        node["power"]["status"] = "unknown"
-    if down:
-        node["last_seen"] = now - 5400
-        node["error"] = "No answer from the node (timeout)"
-        node["alerts"] = [{"level": "crit", "text": "Node is down: " + node["error"]}]
-        return node
-    if unknown:
-        node["last_seen"] = None
-        node["power"]["status"] = "unknown"
-        node["error"] = "SSH login was refused; the monitoring key is not installed on the node"
-        return node
-    ncpu = {"main": 16, "gpu": 64, "bigmem": 96}.get(grp, 32)
-    busy = random.Random(name).random()
-    lo, hi = (85, 100) if busy > .6 else (0, 6) if busy < .25 else (20, 75)
-    cpu = wave(name + "c", now, 900, lo, hi)
-    total = {"main": 64, "gpu": 512, "bigmem": 1024}.get(grp, 192) * GIB
-    mem = 96.4 if i == 3 else wave(name + "m", now, 1800, 8, 80)
-    speed = 10000 if grp in ("main", "gpu") else 1000
-    rx, tx = wave(name + "r", now, 300, 2e4, speed * 4e4), wave(name + "t", now, 400, 1e4, speed * 2e4)
-    home = 78.3 + (now - START) / 36000.0
-    fs = [{"mount": "/", "device": "/dev/sda2", "type": "xfs", "total": 447 * GIB, "used": int(447 * GIB * (.91 if i == 12 else .12 + busy * .4)), "pct": 91.0 if i == 12 else round(12 + busy * 40, 1)},
-          {"mount": "/home", "device": "/dev/md0" if main else "main:/home", "type": "xfs" if main else "nfs4", "total": 43 * 1024 * GIB, "used": int(43 * 1024 * GIB * home / 100), "pct": round(home, 1)}]
-    if grp == "gpu":
-        fs.append({"mount": "/scratch", "device": "/dev/nvme0n1p1", "type": "xfs", "total": 3500 * GIB, "used": int(3500 * GIB * (.97 if i == args.subs else .33)), "pct": 97.0 if i == args.subs else 33.0})
-        node["gpus"] = [{"index": g, "name": "GPU Model A 24GB", "util": None if (i == args.subs - 1 and g == 2) else round(wave("%s g%d" % (name, g), now, 600, 0 if g else 60, 100)),
-                         "mem_used": int(wave("%s v%d" % (name, g), now, 900, 1, 23) * GIB), "mem_total": 24 * GIB, "temp": round(wave("%s h%d" % (name, g), now, 900, 41, 79)),
-                         "power": round(wave("%s p%d" % (name, g), now, 600, 40, 300), 1)} for g in range(4)]
-    temp = None if i == 8 else 91.0 if i == 3 else round(38 + cpu * .35, 1)
-    cores = [round(max(0, min(100, cpu + random.Random("%s%d%d" % (name, c, now // 5)).uniform(-22, 22))), 1) for c in range(ncpu)]
-    node.update({
-        "system": {"os": "Rocky Linux 9.5", "kernel": "5.14.0-503.el9.x86_64", "cpu_model": "Example CPU 8352 @ 2.60GHz", "ncpu": ncpu, "uptime": 3600 * 24 * (3 + i) + 4000},
-        "load": [round(cpu * ncpu / 100, 2), round(cpu * ncpu / 108, 2), round(cpu * ncpu / 115, 2)],
-        "cpu": {"pct": round(cpu, 1), "iowait": round(wave(name + "w", now, 500, 0, 4), 1), "cores": cores},
-        "mem": {"pct": round(mem, 1), "total": total, "used": int(total * mem / 100), "swap_total": 0 if grp == "bigmem" else 16 * GIB, "swap_used": 0 if grp == "bigmem" else int((12 if i == 3 else .2) * GIB)},
-        "net": {"pct": None if i == 8 else round((rx + tx) / (speed * 125000.0) * 100, 1), "rx": rx, "tx": tx,
-                "ifaces": [{"name": "eno1", "rx": rx, "tx": tx, "speed": None if i == 8 else speed}, {"name": "ib0", "rx": 0, "tx": 0, "speed": 100000}]},
-        "io": {"read": wave(name + "i", now, 200, 0, 2e8), "write": wave(name + "o", now, 260, 0, 9e7)}, "fs": fs,
-        "temp": temp, "temps": [] if temp is None else [{"label": "CPU 0", "c": temp}, {"label": "CPU 1", "c": temp - 3}, {"label": "NVMe", "c": 39.0}],
-        "raid": [{"name": "md0", "state": "degraded"}, {"name": "md1", "state": "ok"}] if main else [{"name": "md0", "state": "rebuilding" if i == 12 else "ok"}] if i % 4 == 0 else [],
-        "users": [USERS[0], USERS[1], USERS[0]] if main else [USERS[i % 5]] if i % 7 == 0 else [],
-        "failed_units": ["example-backup.service"] if i in (3, 11) else [],
-        "jobs": None if args.no_scheduler else 0 if main else sum(1 for j in jobs(now)["jobs"] if j["nodes"] and name in j["nodes"].split(",")),
-    })
-    al = node["alerts"]
-    if main:
-        al.append({"level": "crit", "text": "RAID md0 is degraded"})
-    if i == 3:
-        al += [{"level": "crit", "text": "Temperature 91 C"}, {"level": "warn", "text": "Memory use 96%"}]
-    if i == 12:
-        al.append({"level": "warn", "text": "RAID md0 is rebuilding"})
-        al.append({"level": "warn", "text": "Disk / 91% full"})
-    if i == args.subs:
-        al.append({"level": "crit", "text": "Disk /scratch 97% full"})
-    if args.hostile and i == 1:
-        node["users"] = ["<img src=x onerror=alert(1)>"]
-        al.append({"level": "warn", "text": "<script>alert(2)</script>" + "긴글" * 60})
-        node["label"] = "a-very-long-node-label-that-has-no-spaces-at-all"
-    return node
-
-
-def snapshot():
-    now = time.time()
-    return {"time": now, "interval": args.interval, "nodes": [make_node(i, n, now) for i, n in enumerate(names())]}
-
-
-def processes(name):
-    now = time.time()
-    rnd = random.Random(name)
-    out = []
-    cmds = ["python3", "lmp_mpi", "gmx_mpi", "vasp_std", "java", "bash", "sshd", "systemd-journal", "R", "node_exporter"]
-    if args.hostile:
-        cmds = ["<b onmouseover=alert(1)>x</b>", "=cmd|' /C calc'!A0"] + cmds
-    for k in range(340):
-        pid = 1 if k == 0 else 800 + k * 37
-        if (name, pid) in killed:
-            continue
-        big = 0 < k < 9
-        mem = rnd.uniform(.5, 9) if big else rnd.uniform(0, .2)
-        out.append({"pid": pid, "user": "root" if k == 0 or not big and k % 3 else rnd.choice(USERS), "start": 1000 + k,
-                    "cpu": None if k == 20 else round(wave("%s%d" % (name, k), now, 120, 60, 1600) if big else rnd.uniform(0, 1), 1),
-                    "mem": round(mem, 1), "rss": int(mem * 1.9 * GIB), "state": "R" if big else "S", "comm": "systemd" if k == 0 else cmds[k % len(cmds)]})
-    return {"time": now, "processes": out}
-
-
 def jobs(now):
     if args.no_scheduler:
         return {"scheduler": None, "error": None, "jobs": []}
     out = []
-    for k in range(18):
-        run = k < 13
-        nodes = ["n%02d" % ((k * 2) % args.subs + 1 + d) for d in range(2 if k % 4 == 0 else 1)]
-        out.append({"id": str(4100 + k), "name": ["md_run_a", "train-model", "relax_cell", "align_reads"][k % 4], "user": USERS[k % 5], "state": "RUNNING" if run else "PENDING",
-                    "queue": "gpu" if k % 4 == 1 else "normal", "nodes": ",".join(nodes) if run else "", "cores": 32 * len(nodes), "elapsed": clock(int(9000 * k + 300 + now - START)) if run else "0:00"})
+    for s in servers:
+        for w in s.work:
+            if w[5] and s.state(now) == "up":
+                k = len(out)
+                out.append({"id": str(4100 + k), "name": w[5], "user": w[0], "state": "RUNNING", "queue": s.group or "normal", "nodes": s.name, "cores": int(w[2]) or 1, "elapsed": clock(int(5000 * (k + 1) + now - START))})
+    if len(servers) > 3:
+        out += [{"id": str(4200 + k), "name": n, "user": u, "state": "PENDING", "queue": "normal", "nodes": "", "cores": 32, "elapsed": "0:00"} for k, (u, n) in enumerate([("user1", "my_next_run"), ("user4", "relax_cell_2")])]
     return {"scheduler": "slurm", "error": None, "jobs": out}
 
 
-def history(name, rng):
+def day(s, t):
+    """The daily rhythm of a server's use, around 1."""
+    return 1 + .4 * math.sin(6.28 * t / 86400 + len(s.work) + s.ncpu) + .05 * math.sin(t / 700)
+
+
+def past(s, t, now):
+    """(cpu %, memory %, GPU %) at time t. At `now` it equals what /api/nodes shows, so graph and cards agree."""
+    f = day(s, t) / day(s, now)
+    mem = 100 * (4 + sum(w[3] for w in s.work)) / s.mem
+    return (min(100, 100 * (sum(w[2] for w in s.work) + .06) / s.ncpu * f), min(98, mem * (.8 + .2 * f)),
+            min(100, 88 * sum(w[4] for w in s.work) / float(s.gpus) * f) if s.gpus else None)
+
+
+def history(s, rng):
     now, span = time.time(), RANGES[rng]
-    n = 60 if rng == "1h" else 360
-    gpu = kind(names().index(name)) == "gpu"
-    pts = []
+    n, pts = 60 if rng == "1h" else 360, []
+    if s.trouble.get("setup"):
+        return {"points": []}
     for k in range(n):
         t = now - span + span * (k + 1) / n
-        if .55 < k / float(n) < .62:
-            continue  # recording gap
-        hole = .3 < k / float(n) < .33
-        p = span / 5.0
-        pts.append({"t": int(t), "cpu": None if hole else round(wave(name + "c", t, p, 5, 98), 1), "mem": round(wave(name + "m", t, p * 2, 20, 70), 1), "rx": wave(name + "r", t, p, 1e5, 9e7),
-                    "tx": wave(name + "t", t, p, 1e5, 4e7), "gpu": round(wave(name + "g", t, p, 0, 100), 1) if gpu else None, "temp": round(wave(name + "h", t, p, 41, 72), 1)})
+        if s.off_at and t > s.off_at and (not s.boot > s.off_at or t < s.boot):
+            pts.append({"t": int(t), "cpu": None, "mem": None, "rx": None, "tx": None, "gpu": None, "temp": None})
+            continue
+        cpu, mem, gpu = past(s, t, now)
+        pts.append({"t": int(t), "cpu": round(cpu, 1), "mem": round(mem, 1), "rx": 1.4e7 * day(s, t), "tx": 6e6 * day(s, t), "gpu": None if gpu is None else round(gpu, 1),
+                    "temp": round(s.trouble.get("hot") or 36 + cpu * .3, 1)})
     return {"points": pts}
 
 
 def report(rng):
-    span, rows = RANGES[rng], []
-    for i, n in enumerate(names()):
-        r = random.Random(n + rng)
-        dead = i == 14
-        rows.append({"node": n, "cpu_avg": None if dead else round(r.uniform(2, 88), 1), "cpu_max": None if dead else round(r.uniform(89, 100), 1), "mem_avg": None if dead else round(r.uniform(10, 60), 1),
-                     "mem_max": None if dead else round(r.uniform(61, 97), 1), "rx_bytes": None if dead else int(r.uniform(1e6, 2e7) * span), "tx_bytes": None if dead else int(r.uniform(1e6, 1e7) * span),
-                     "up_pct": 0.0 if dead else 71.5 if i == 9 else 100.0, "samples": 0 if dead else span // 60})
-    users = [{"user": u, "core_hours": round(random.Random(u + rng).uniform(3, 400) * span / 3600, 2)} for u in USERS]
+    now, loc = time.time(), time.localtime()
+    month = lambda k: time.mktime((loc.tm_year, loc.tm_mon + k, 1, 0, 0, 0, 0, 0, -1))
+    lo, hi = {"this_month": (month(0), now), "last_month": (month(-1), month(0))}.get(rng) or (now - RANGES[rng], now)
+    out = {"from": lo, "to": hi, "nodes": [], "users": []}
+    begin = now - 86400 * args.days
+    if begin > lo + 60:
+        out["data_from"] = begin
+    lo = max(lo, begin)
+    span, users = max(0, hi - lo), {}
+    if not span:
+        return out
+    for s in servers:
+        dead = bool(s.trouble.get("setup"))
+        seen = [past(s, lo + span * k / 300, now) for k in range(301)]
+        mean, top = lambda i: round(sum(x[i] for x in seen) / len(seen), 1), lambda i: round(max(x[i] for x in seen), 1)
+        out["nodes"].append({"node": s.name, "cpu_avg": None if dead else mean(0), "cpu_max": None if dead else top(0), "mem_avg": None if dead else mean(1), "mem_max": None if dead else top(1),
+                             "rx_bytes": None if dead else int(1.4e7 * span), "tx_bytes": None if dead else int(6e6 * span),
+                             "up_pct": 0.0 if dead else 99.0 if s.trouble.get("off") or s.trouble.get("silent") else 100.0, "samples": int(span / args.interval)})
+        hours, total = span / 3600 * s.ncpu * mean(0) / 100, sum(w[2] for w in s.work) + .06
+        for w in [] if dead else s.work + [("root", "", .06)]:
+            users[w[0]] = users.get(w[0], 0) + hours * w[2] / total
+    out["users"] = sorted(({"user": u, "core_hours": round(h, 2)} for u, h in users.items()), key=lambda x: -x["core_hours"])
     if args.hostile:
-        users.append({"user": "=1+1", "core_hours": 1.5})
-    return {"nodes": rows, "users": users}
+        out["users"].append({"user": "=1+1", "core_hours": 1.5})
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -217,12 +290,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, bytes):
             body = json.dumps(body).encode()
         self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Content-Security-Policy", CSP)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
-        for k, v in extra:
+        for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Content-Security-Policy", CSP), ("X-Content-Type-Options", "nosniff"), ("Cache-Control", "no-store")) + tuple(extra):
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
@@ -230,7 +298,7 @@ class Handler(BaseHTTPRequestHandler):
     def fail(self, code, err, message=""):
         body = {"error": err, "message": message}
         if code == 401:
-            body["site"] = "Example Cluster"
+            body["site"] = args.site
         self.send(code, body)
 
     def session(self):
@@ -250,23 +318,30 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(404, "not_found")
             with open(full, "rb") as fh:
                 return self.send(200, fh.read(), TYPES.get(os.path.splitext(f)[1], "application/octet-stream"))
-        s = self.session()
+        s, now = self.session(), time.time()
         if not s:
             return self.fail(401, "unauthorized")
         if path == "/api/me":
-            return self.send(200, dict(s, site="Example Cluster", version="mock"))
+            me = dict(s, site=args.site, version="mock")
+            if not args.old_api:
+                me.update(contact=args.contact, main_name="main", main_address="192.0.2.10")
+            return self.send(200, me)
         if path == "/api/nodes":
-            return self.send(200, snapshot())
+            return self.send(200, {"time": now, "interval": args.interval, "nodes": [node_json(x, now) for x in servers]})
         if path.startswith("/api/nodes/") and path.endswith("/processes"):
-            name = unquote(path[len("/api/nodes/"):-len("/processes")])
-            return self.send(200, processes(name)) if name in names() else self.fail(404, "not_found")
+            x = find(unquote(path[len("/api/nodes/"):-len("/processes")]))
+            return self.send(200, {"time": now, "processes": processes(x, now)}) if x else self.fail(404, "unknown_node")
         if path == "/api/jobs":
-            return self.send(200, jobs(time.time()))
-        if path in ("/api/history", "/api/report") and q.get("range") in RANGES:
-            if path == "/api/report":
+            return self.send(200, jobs(now))
+        if path == "/api/report":
+            if q.get("range") in RANGES or (not args.old_api and q.get("range") in ("this_month", "last_month")):
                 return self.send(200, report(q["range"]))
-            if q.get("node") in names():
-                return self.send(200, history(q["node"], q["range"]))
+            return self.fail(400, "bad_request", "range must be one of ...")
+        if path == "/api/history":
+            if q.get("range") not in RANGES:
+                return self.fail(400, "bad_request", "range must be one of ...")
+            x = find(q.get("node"))
+            return self.send(200, history(x, q["range"])) if x else self.fail(404, "unknown_node")
         if path == "/api/audit":
             return self.send(200, {"entries": audit}) if s["admin"] else self.fail(403, "forbidden")
         self.fail(404, "not_found")
@@ -275,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             data = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode() or "{}")
         except ValueError:
-            return self.fail(400, "bad_json")
+            return self.fail(400, "bad_request")
         ip = "198.51.100.7"
         if self.path == "/api/login":
             user = data.get("username")
@@ -284,18 +359,18 @@ class Handler(BaseHTTPRequestHandler):
                     return self.fail(429, "locked", "Too many failed attempts. Try again in 10 minute(s).")
                 if user not in ACCOUNTS or ACCOUNTS[user][0] != data.get("password"):
                     failures[user] = failures.get(user, 0) + 1
-                    log(str(user), ip, "login", "", "failed")
+                    log("(unknown account)" if user not in ACCOUNTS else user, ip, "login", "", "refused: bad_credentials")
                     return self.fail(401, "bad_credentials")
                 failures.pop(user, None)
                 token = secrets.token_hex(16)
                 sessions[token] = {"user": user, "admin": ACCOUNTS[user][1], "csrf": secrets.token_hex(16)}
-                log(user, ip, "login", "", "ok")
+                log(user, ip, "login", "", "ok (admin)" if ACCOUNTS[user][1] else "ok")
             return self.send(200, sessions[token], extra=[("Set-Cookie", "srvmon_session=%s; HttpOnly; SameSite=Strict; Path=/" % token)])
         s = self.session()
         if not s:
             return self.fail(401, "unauthorized")
         if self.headers.get("X-CSRF-Token") != s["csrf"]:
-            return self.fail(403, "bad_csrf")
+            return self.fail(403, "csrf")
         if self.path == "/api/logout":
             for k in [k for k, v in sessions.items() if v is s]:
                 del sessions[k]
@@ -305,46 +380,75 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.endswith("/kill"):
             name = unquote(self.path[len("/api/nodes/"):-len("/kill")])
             killed.add((name, data.get("pid")))
-            log(s["user"], ip, "kill", "%s pid=%s %s" % (name, data.get("pid"), data.get("signal")), "ok")
-            return self.send(200, {"ok": True, "message": "sent"})
+            message = "SIG%s sent to process %s" % (data.get("signal"), data.get("pid"))
+            log(s["user"], ip, "kill -%s" % data.get("signal"), "%s pid %s" % (name, data.get("pid")), "ok: " + message)
+            return self.send(200, {"ok": True, "message": message})
         if self.path == "/api/power":
-            act, targets = data.get("action"), data.get("nodes") or []
-            if act != "status" and data.get("password") != ACCOUNTS[s["user"]][0]:
-                return self.fail(401, "bad_password")
-            if "main" in targets and data.get("confirm") != "main":
-                return self.fail(400, "confirm_required")
-            time.sleep(.6)
-            out = []
-            for n in targets:
-                ok, msg = n != "n04", {"on": "power-on accepted by the BMC; booting takes a few minutes", "off": "hard power off accepted by the BMC",
-                                         "reset": "hard power reset accepted by the BMC"}.get(act, "%s accepted by the node; it starts in a few seconds" % act)
-                if act == "status":
-                    ok, msg = True, "power is %s (reported by the BMC)" % ("off" if power.get(n) == "off" or n in ("n09", "n17") else "on")
-                elif not ok:
-                    msg = "the BMC did not answer in time"
-                elif n != "main":
-                    power[n] = "off" if act in ("shutdown", "off") else "on"
-                out.append({"node": n, "ok": ok, "message": msg})
-            log(s["user"], ip, "power " + str(act), ",".join(targets), "ok" if all(r["ok"] for r in out) else "partial")
-            return self.send(200, {"results": out})
+            return self.power(s, data, ip)
         self.fail(404, "not_found")
 
+    def power(self, s, data, ip):
+        act, names, now = data.get("action"), data.get("nodes") or [], time.time()
+        if "main" in names and data.get("confirm") != "main":
+            return self.fail(400, "confirm_required")
+        if act != "status" and data.get("password") != ACCOUNTS[s["user"]][0]:
+            log(s["user"], ip, act, ",".join(names), "refused: bad_password")
+            return self.fail(401, "bad_password", "Wrong password. Nothing was done.")
+        if act != "status":
+            for n in names:
+                log(s["user"], ip, act, n, "requested")
+        time.sleep(.6)
+        out = []
+        for n in names:
+            x = find(n)
+            if act == "status":
+                ok = x.ipmi or x.state(now) == "up"
+                msg = "power is %s (reported by the BMC)" % ("on" if x.power_on(now) else "off") if x.ipmi else "power is on (the node answers over SSH)" if ok else "power state unknown: no answer (switched off, or blocked by a firewall)"
+            elif n == args.fail:
+                ok, msg = False, "not confirmed (no answer in time): the command may or may not have arrived"
+            elif act in ("shutdown", "reboot") and x.state(now) != "up":
+                ok, msg = False, "could not connect, nothing was sent: no answer (switched off, or blocked by a firewall)"
+            else:
+                ok, msg = True, {"on": "power-on accepted by the BMC; booting takes a few minutes", "off": "hard power off accepted by the BMC", "reset": "hard power reset accepted by the BMC"}.get(act, "%s accepted by the node; it starts in a few seconds" % act)
+                x.act(act, now)
+            out.append({"node": n, "ok": ok, "message": msg})
+            log(s["user"], ip, act, n, ("ok: " if ok else "failed: ") + msg)
+        return self.send(200, {"results": out})
 
-class Server(ThreadingMixIn, HTTPServer):
+
+class HTTP(ThreadingMixIn, HTTPServer):
     daemon_threads = True
+
+
+def add_node(*_):
+    servers.append(Server("n%02d" % len(servers), "cpu", 32, 192))
+    sessions.clear()
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=18080)
-    ap.add_argument("--subs", type=int, default=24)
+    ap.add_argument("--scene", choices=("cluster", "healthy", "one", "one-warn", "rebuild"), default="cluster")
+    ap.add_argument("--subs", type=int, default=24, help="number of servers besides the main one (cluster, healthy)")
     ap.add_argument("--interval", type=int, default=5)
+    ap.add_argument("--days", type=float, default=200, help="how many days ago the records begin")
+    ap.add_argument("--site", default="Example Lab")
+    ap.add_argument("--contact", default="")
+    ap.add_argument("--fail", default="n04", help="this server never confirms a power command")
+    ap.add_argument("--main-power", action="store_true", help="allow shutdown and restart of the main server")
+    ap.add_argument("--old-api", action="store_true", help="leave out contact, main_address and the monthly reports")
     ap.add_argument("--hostile", action="store_true", help="names containing HTML, formulas and very long words")
     ap.add_argument("--no-scheduler", action="store_true")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
-    now = time.time()
-    log("admin", "198.51.100.7", "power reboot", "n02,n03", "ok", now - 86400)
-    log("user1", "198.51.100.9", "login", "", "ok", now - 7200)
+    build()
+    ago = time.time() - 86400
+    if len(servers) > 4:
+        for j, node in enumerate(("n02", "n03")):
+            log("admin", "198.51.100.7", "reboot", node, "requested", ago)
+        for j, node in enumerate(("n02", "n03")):
+            log("admin", "198.51.100.7", "reboot", node, "ok: reboot accepted by the node; it starts in a few seconds", ago + 2 + j)
+    log("user1", "198.51.100.9", "login", "", "ok", time.time() - 7200)
+    signal.signal(signal.SIGUSR1, add_node)
     print("mock on http://127.0.0.1:%d  (admin/admin, user1/user1)" % args.port, flush=True)
-    Server(("127.0.0.1", args.port), Handler).serve_forever()
+    HTTP(("127.0.0.1", args.port), Handler).serve_forever()

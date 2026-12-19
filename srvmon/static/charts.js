@@ -39,12 +39,12 @@ class LineChart {
     const same = spec.points === this.spec.points && spec.title === this.spec.title && spec.to === this.spec.to;
     if (!same && spec.points !== this.spec.points) this.index = null;
     this.spec = spec;
-    if (!same) this.draw();
+    if (!same) this.draw(); else this.drawStats();
   }
   draw() {
     const s = this.spec, W = this.width = this.plot.clientWidth, H = 170;
     if (!W) return;
-    const pad = { l: s.binary ? 66 : 40, r: 10, t: 8, b: 22 };
+    const pad = { l: s.binary ? 78 : 48, r: 10, t: 8, b: 22 };
     const pts = s.points, vals = [];
     for (const p of pts) for (const q of s.series) if (known(p[q.id])) vals.push(p[q.id]);
     this.caption.textContent = s.title;
@@ -91,16 +91,20 @@ class LineChart {
     this.marks = svg('g', {});
     g.append(this.marks);
     this.plot.append(g, this.tip);
-    const rows = s.series.map((q) => {
-      const v = pts.map((p) => p[q.id]).filter(known);
-      const last = pts.length ? pts[pts.length - 1][q.id] : null;
-      return [q, last, v.length ? v.reduce((a, b) => a + b, 0) / v.length : null, v.length ? Math.max(...v) : null];
-    });
-    this.stats.append(h('table', { class: 'chart-stats' },
-      h('thead', null, h('tr', null, [t('series'), t('now'), t('avg'), t('max')].map((c, i) => h('th', { scope: 'col', class: i ? 'num' : null }, c)))),
-      h('tbody', null, rows.map(([q, a, b, c]) => h('tr', null, h('td', null, h('span', { class: 'key ' + q.color }), q.label), [a, b, c].map((v) => h('td', { class: 'num' }, s.fmt(v))))))));
+    this.drawStats();
     this.plot.setAttribute('aria-label', s.title + '. ' + t('chartHelp'));
     if (this.index !== null) this.select(this.index);
+  }
+  drawStats() {
+    const s = this.spec, pts = s.points;
+    if (!this.marks) return;
+    const rows = s.series.map((q) => {
+      const v = pts.map((p) => p[q.id]).filter(known);
+      return [q, s.live ? s.live[q.id] : null, v.length ? v.reduce((a, b) => a + b, 0) / v.length : null, v.length ? Math.max(...v) : null];
+    });
+    this.stats.replaceChildren(h('table', { class: 'chart-stats' },
+      h('thead', null, h('tr', null, [t('series'), t('now'), t('avg'), t('max')].map((c, i) => h('th', { scope: 'col', class: i ? 'num' : null }, c)))),
+      h('tbody', null, rows.map(([q, a, b, c]) => h('tr', null, h('td', null, h('span', { class: 'key ' + q.color }), q.label), [a, b, c].map((v) => h('td', { class: 'num' }, s.fmt(v))))))));
   }
   point(e) {
     if (!this.marks) return;

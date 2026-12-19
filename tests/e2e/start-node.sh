@@ -13,4 +13,4 @@ done
 mkdir -p /run/sshd
 ssh-keygen -A
 rm -f /run/nologin
-exec /usr/sbin/sshd -D -e
+exec /usr/sbin/sshd -D -e -p "${SSHD_PORT:-22}"

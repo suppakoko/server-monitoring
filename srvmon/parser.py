@@ -283,7 +283,11 @@ def _parse_proc(lines):
         pid, start, ticks, rss = [_num(x, int) for x in (f[0], f[3], f[4], f[5])]
         if None in (pid, start, ticks, rss):
             continue
-        out[(pid, start)] = {"pid": pid, "user": _clean(f[2], 64), "start": start, "ticks": ticks,
+        uid, user = _num(f[1], int), _clean(f[2], 64)
+        # Below 1000 = made by the system or a package; 65534 = nobody; a bare number = no such
+        # account here, usually a service inside a container.
+        system = None if uid is None else uid < 1000 or uid == 65534 or user.isdigit()
+        out[(pid, start)] = {"pid": pid, "user": user, "system": system, "start": start, "ticks": ticks,
                              "rss_pages": max(0, rss), "state": _clean(f[6], 1), "comm": _clean(f[7], 64)}
     return out, total
 
@@ -368,7 +372,7 @@ def _processes(prev, cur, dt):
         if used:
             users[p["user"]] = users.get(p["user"], 0.0) + used / tck
         rss = p["rss_pages"] * cur["pagesize"]
-        procs.append({"pid": p["pid"], "user": p["user"], "start": p["start"],
+        procs.append({"pid": p["pid"], "user": p["user"], "system": p["system"], "start": p["start"],
                       "cpu": None if used is None else round(100.0 * used / tck / dt, 1),
                       "mem": _pct(rss, mem_total), "rss": rss, "state": p["state"], "comm": p["comm"]})
     procs.sort(key=lambda p: (-(p["cpu"] or 0), -p["rss"], p["pid"]))

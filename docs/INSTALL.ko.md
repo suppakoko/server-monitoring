@@ -86,6 +86,14 @@ sudo /usr/local/bin/srvmonctl restart
 
 ## 하부 노드
 
+보통은 `sudo /usr/local/bin/srvmonctl add-node`만 실행하고 물어보는 대로 답하면 됩니다. [서버 추가 안내](ADD_SERVER.ko.md)를 보세요. 아래는 질문 없이 추가하거나 스크립트로 여러 대를 추가할 때 쓰는 방법입니다.
+
+```sh
+sudo /usr/local/bin/srvmonctl add-node 이름 주소 [옵션]
+```
+
+지문을 확인하고 등록한 뒤, 그 서버를 준비하는 명령 두 줄을 보여 줍니다.
+
 ### add-node 옵션
 
 | 옵션 | 뜻 |
@@ -97,6 +105,7 @@ sudo /usr/local/bin/srvmonctl restart
 | `--bmc-address`, `--bmc-user`, `--bmc-interface` | IPMI. 비밀번호는 명령에 적지 않고 물어볼 때 입력(명령에 적으면 다른 사용자에게 보임) |
 | `--yes` | 지문 확인을 건너뜀. 남이 끼어들 수 없는 망에서만 사용 |
 | `--no-restart` | 바로 다시 시작하지 않음. 여러 대를 잇달아 추가할 때 편함 |
+| `--lang ko` / `--lang en` | 메시지 언어. 없으면 컴퓨터의 언어 설정을 따름 |
 
 지문 확인은 메인노드가 엉뚱한 컴퓨터를 하부 노드로 믿는 일을 막습니다. 하부 노드에서 `node-setup.sh`를 실행하면 마지막에 같은 값이 나오므로, 그것을 먼저 실행하고 비교해도 됩니다. 다음 명령은 언제든 최신 `node-setup.sh`를 만듭니다.
 

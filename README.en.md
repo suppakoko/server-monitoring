@@ -30,13 +30,20 @@ Every account that can log in with a password may look; members of `wheel` or `s
 
 ## Add a sub node
 
+One command asks for everything, one question at a time, and connects the server:
+
 ```sh
-sudo /usr/local/bin/srvmonctl add-node n01 192.0.2.11
+sudo /usr/local/bin/srvmonctl add-node
 ```
 
-It shows the node's SSH fingerprint, asks for approval, then prints the two commands that prepare the node:
+Have ready: the server's address, and an account of yours on that server that may use sudo. The steps are: address, name, description (optional), what srvmon may do there (shut down and restart, or only watch), power-on (optional), comparing the server's SSH fingerprint, and then your password on that server, typed straight into ssh and sudo: srvmon does not see it. At the end the connection is tested. If something fails half way, run the same command again; it offers to finish the server.
+
+Messages are Korean or English according to the locale; `--lang ko|en` overrides it.
+
+For scripts, or by hand:
 
 ```sh
+sudo /usr/local/bin/srvmonctl add-node n01 192.0.2.11      # shows the fingerprint, asks for approval
 scp /opt/srvmon/node-setup.sh 192.0.2.11:node-setup.sh
 ssh -t 192.0.2.11 sudo sh ./node-setup.sh      # --monitor-only, --from MAIN_IP, --remove
 sudo /usr/local/bin/srvmonctl check
@@ -48,7 +55,7 @@ Other commands: `list`, `remove-node`, `restart`, `pubkey`, `bundle`.
 
 | Action | Needs |
 |---|---|
-| Shut down, restart | `node-setup.sh` on the node |
+| Shut down, restart | Allowed when the node was added (not with "only watch" or `--monitor-only`) |
 | Switch on | IPMI (`--bmc-address`, `--bmc-user`; password is prompted) or Wake-on-LAN (`--mac`, `--wol-broadcast`) |
 | Force off, force restart | IPMI, and `ipmitool` on the main node |
 

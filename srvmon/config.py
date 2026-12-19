@@ -10,6 +10,9 @@ MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
 
 
+MAX_CONTACT = 200
+
+
 class ConfigError(Exception):
     pass
 
@@ -41,6 +44,7 @@ class Config(object):
         self.path = None
         # [server]
         self.site = "Server Monitor"
+        self.contact = ""                 # shown after login: who to call when a server has trouble
         self.listen = "0.0.0.0"
         self.port = 8443
         self.tls_cert = "/etc/srvmon/tls/cert.pem"
@@ -82,7 +86,7 @@ class Config(object):
 
 
 _FIELDS = {
-    "server": {"site": str, "listen": str, "port": int, "tls_cert": str, "tls_key": str,
+    "server": {"site": str, "contact": str, "listen": str, "port": int, "tls_cert": str, "tls_key": str,
                "data_dir": str, "helper_socket": str, "service_user": str},
     "auth": {"pam_service": str, "allow_groups": list, "admin_groups": list, "allow_root": bool,
              "session_minutes": int, "max_failures": int, "lockout_minutes": int},
@@ -133,7 +137,7 @@ def load(path):
                 if key not in ("name", "label", "group", "address"):
                     raise ConfigError("[main] unknown key: %s" % key)
             main = Node(sec.get("name", main.name).strip(), role="main",
-                        address=sec.get("address", "127.0.0.1").strip(),
+                        address=sec.get("address", "").strip() or "127.0.0.1",
                         label=sec.get("label", "").strip(), group=sec.get("group", "").strip())
         elif section.startswith("node:"):
             for key in sec:
@@ -153,6 +157,10 @@ def load(path):
 def _validate(cfg):
     if not 1 <= cfg.port <= 65535:
         raise ConfigError("[server] port out of range")
+    if len(cfg.contact) > MAX_CONTACT:
+        raise ConfigError("[server] contact: at most %d characters" % MAX_CONTACT)
+    if not all(c.isprintable() for c in cfg.contact):
+        raise ConfigError("[server] contact: one line of plain text only (no line breaks or control characters)")
     seen = set()
     for n in cfg.nodes:
         where = "node %r" % n.name
