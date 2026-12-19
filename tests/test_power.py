@@ -244,6 +244,15 @@ class PowerCase(unittest.TestCase):
         self.assertEqual(power.kill(self.cfg, self.plain, 42, 777, "TERM")[1][:6], "PID 42")
 
 
+class SshConfigCase(unittest.TestCase):
+    def test_no_ssh_configuration_is_read(self):
+        from srvmon import remote
+        cfg = config.Config()
+        argv = remote.ssh_argv(cfg, config.Node("n01", address="192.0.2.11"))
+        self.assertEqual(argv[:3], ["ssh", "-F", "/dev/null"])
+        self.assertEqual(argv.count("-F"), 1)
+
+
 class NodeActionCase(unittest.TestCase):
     """The script itself, only with `id` faked and every power command replaced by a recorder.
     PATH inside the script is fixed, so the copy under test gets a patched PATH line."""
@@ -325,6 +334,40 @@ class NodeActionCase(unittest.TestCase):
         with open("/proc/%d/stat" % child.pid) as f:
             start = f.read().rpartition(")")[2].split()[19]
         self.assertEqual(self.run_script("kill", str(child.pid), start, "KILL")[0], 0)
+
+    def smart(self, devices, smartctl="echo \"ARGS $*\"; echo @@cut"):
+        """`date` is faked as well: every call is 20 seconds later than the one before."""
+        self.tool("lsblk", "printf '%s'" % "".join(d + " disk\\n" for d in devices))
+        self.tool("smartctl", smartctl)
+        self.tool("date", 'n=$(cat "{0}/now" 2>/dev/null || echo 0); echo $((n + 20)) > "{0}/now"; echo $n'.format(self.dir))
+        for name in ("timeout", "head", "sed", "cat", "readlink"):
+            if not os.path.lexists(os.path.join(self.bin, name)):
+                os.symlink(shutil.which(name), os.path.join(self.bin, name))
+        with open(self.copy) as f:
+            text = f.read()
+        self.assertEqual(text.count('[ -b "/dev/$dev" ]'), 1)
+        with open(self.copy, "w") as f:
+            f.write(text.replace('[ -b "/dev/$dev" ]', "true").replace("SYSBLOCK=/sys/block", "SYSBLOCK=" + self.dir))
+        rc, out, _ = self.run_script("smart")
+        self.assertEqual(rc, 0)
+        return out.splitlines()
+
+    def test_smart_says_when_time_ran_out(self):
+        lines = self.smart(["sda", "sdb", "sdc", "sdd"])
+        self.assertEqual([l for l in lines if l.startswith("@@")], ["@@disk sda", "@@disk sdb", "@@cut", "@@end"])
+        self.assertIn("ARGS -n standby -i -H -A /dev/sda", lines)
+        self.assertIn(" @@cut", lines)                  # printed by smartctl: cannot pass for ours
+
+    def test_smart_with_enough_time_is_complete(self):
+        self.assertEqual([l for l in self.smart(["sda", "sdb"]) if l.startswith("@@")], ["@@disk sda", "@@disk sdb", "@@end"])
+
+    def test_smart_leaves_out_empty_usb_slots_but_not_failed_disks(self):
+        for name, place, size in (("sda", "pci0/ata1", "0"), ("sdb", "pci0/usb1/1-1", "0"), ("sdc", "pci0/usb1/1-2", "800")):
+            os.makedirs(os.path.join(self.dir, "devices", place, name))
+            os.symlink(os.path.join("devices", place, name), os.path.join(self.dir, name))
+            with open(os.path.join(self.dir, name, "size"), "w") as f:
+                f.write(size + "\n")
+        self.assertEqual([l for l in self.smart(["sda", "sdb", "sdc"]) if l.startswith("@@")], ["@@disk sda", "@@disk sdc", "@@end"])
 
     def test_power_is_scheduled_not_immediate(self):
         for action, verb, flag in (("shutdown", "poweroff", "-h"), ("reboot", "reboot", "-r")):

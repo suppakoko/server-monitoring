@@ -115,8 +115,17 @@ df_net() {
 gpu() {
     [ "$STUCK_SMI" -lt 3 ] || return 0
     command -v nvidia-smi >/dev/null || return 0
-    limit 4 nvidia-smi --format=csv,noheader,nounits \
-        --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw
+    # Both at once: with a slow driver they must fit into the same 4 s. "apps ok" tells "no GPU
+    # process" from "not known".
+    {
+        apps=$(limit 4 nvidia-smi --format=csv,noheader,nounits \
+            --query-compute-apps=gpu_uuid,pid,used_memory) &&
+            printf 'apps ok\n%s\n' "$apps" | sed 's/^GPU-/app GPU-/'
+    } | {
+        limit 4 nvidia-smi --format=csv,noheader,nounits </dev/null \
+            --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,uuid
+        cat
+    }
 }
 
 temps() {

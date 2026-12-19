@@ -70,7 +70,8 @@ STEP="checks"
 [ "$(id -u)" -eq 0 ] || die "run this as root:  sudo ./install.sh"
 [ "$SRC" != "$APP" ] || die "run install.sh from a downloaded copy of the source, not from $APP"
 for f in srvmon/__main__.py srvmon/web.py srvmon/helper.py srvmon/collect.sh deploy/srvmon.service \
-         deploy/srvmon-helper.service deploy/srvmonctl deploy/prepare-node.sh deploy/srvmon-node-action; do
+         deploy/srvmon-helper.service deploy/srvmon-smart.service deploy/srvmon-smart.timer \
+         deploy/srvmonctl deploy/srvmonctl_ops.py deploy/qr.py deploy/prepare-node.sh deploy/srvmon-node-action; do
     [ -f "$SRC/$f" ] || die "the source folder is incomplete: $f is missing. Download it again."
 done
 [ -d /run/systemd/system ] || die "this system was not started with systemd, which srvmon needs"
@@ -185,7 +186,7 @@ say "  program        $APP"
 say "  configuration  $CONF"
 say "  data           $DATA"
 say "  web address    https port $PORT"
-say "  services       srvmon, srvmon-helper"
+say "  services       srvmon, srvmon-helper, srvmon-smart (disk health, every 6 hours)"
 if [ "$YES" -eq 0 ]; then
     [ -t 0 ] || die "no terminal to ask on. Add --yes to continue without a question. Nothing was changed."
     printf 'Continue? [y/N] '
@@ -213,7 +214,7 @@ as_service() { runuser -u "$USERNAME" -- "$@"; }
 # ---------------------------------------------------------------- program
 STEP="copying the program to $APP"; step "$STEP"
 STAGE=$(mktemp -d "$APP.new.XXXXXX")
-for item in srvmon static deploy docs install.sh uninstall.sh README.md README.en.md LICENSE VERSION; do
+for item in srvmon static deploy docs install.sh uninstall.sh README.md README.en.md CHANGELOG.md LICENSE; do
     [ -e "$SRC/$item" ] || continue
     cp -R "$SRC/$item" "$STAGE/"
 done
@@ -223,7 +224,9 @@ find "$STAGE" -type d -exec chmod 755 {} +
 find "$STAGE" -type f -exec chmod 644 {} +
 chmod 755 "$STAGE/install.sh" "$STAGE/deploy/srvmonctl" "$STAGE/deploy/prepare-node.sh" "$STAGE/deploy/srvmon-node-action"
 [ ! -f "$STAGE/uninstall.sh" ] || chmod 755 "$STAGE/uninstall.sh"
-/usr/bin/python3 -m compileall -q "$STAGE/srvmon" || die "the program does not compile with this Python (see above). The installed version was not touched."
+/usr/bin/python3 -m compileall -q "$STAGE/srvmon" "$STAGE/deploy" || die "the program does not compile with this Python (see above). The installed version was not touched."
+printf '%s\n' "$SRC" > "$STAGE/SOURCE"         # where "srvmonctl update" looks for a newer version
+chmod 644 "$STAGE/SOURCE"
 OLD=""
 if [ -e "$APP" ]; then
     OLD=$APP.old.$$
@@ -237,6 +240,7 @@ install -o root -g root -m 755 "$APP/deploy/srvmonctl" "$CTL"
 # ---------------------------------------------------------------- configuration, certificate, key
 STEP="configuration"; step "$STEP"
 install -d -o root -g "$USERNAME" -m 750 "$ETC" "$ETC/tls"
+install -d -o root -g root -m 700 "$ETC/totp" /var/lib/srvmon-helper
 if [ -f "$CONF" ]; then
     say "keeping the existing $CONF"
 else
@@ -304,20 +308,13 @@ if [ -f /etc/pam.d/srvmon ]; then
 else
     install -o root -g root -m 644 "$APP/deploy/$PAM_SRC" /etc/pam.d/srvmon
 fi
-for unit in srvmon.service srvmon-helper.service; do
+for unit in srvmon.service srvmon-helper.service srvmon-smart.service srvmon-smart.timer; do
     install -o root -g root -m 644 "$APP/deploy/$unit" "$UNITS/$unit"
 done
-DROPIN=$UNITS/srvmon.service.d/port.conf
-if [ "$PORT" -lt 1024 ]; then
-    mkdir -p "$UNITS/srvmon.service.d"
-    printf '# Written by install.sh: port %s is below 1024.\n[Service]\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n' "$PORT" > "$DROPIN"
-    chmod 644 "$DROPIN"
-else
-    rm -f "$DROPIN"
-    rmdir "$UNITS/srvmon.service.d" 2>/dev/null || true
-fi
+"$CTL" permissions        # a port below 1024, ping on older systems
 if command -v restorecon >/dev/null 2>&1; then
-    restorecon -R "$APP" "$ETC" "$DATA" "$CTL" /etc/pam.d/srvmon "$UNITS/srvmon.service" "$UNITS/srvmon-helper.service" 2>/dev/null || true
+    restorecon -R "$APP" "$ETC" "$DATA" "$CTL" /etc/pam.d/srvmon /var/lib/srvmon-helper \
+        "$UNITS/srvmon.service" "$UNITS/srvmon-helper.service" "$UNITS/srvmon-smart.service" "$UNITS/srvmon-smart.timer" 2>/dev/null || true
 fi
 systemctl daemon-reload
 
@@ -343,43 +340,16 @@ show_logs() {
 }
 if [ "$START" -eq 1 ]; then
     STEP="starting the services"; step "$STEP"
-    systemctl enable srvmon-helper.service srvmon.service
+    systemctl enable srvmon-helper.service srvmon.service srvmon-smart.timer
     systemctl restart srvmon-helper.service || { show_logs; die "srvmon-helper did not start"; }
     systemctl restart srvmon.service || { show_logs; die "srvmon did not start"; }
-    if ! /usr/bin/python3 - "$LISTEN" "$PORT" <<'EOF'
-import os, ssl, stat, sys, time, urllib.error, urllib.request
-host, port = sys.argv[1], sys.argv[2]
-host = {"0.0.0.0": "127.0.0.1", "::": "::1", "": "127.0.0.1"}.get(host, host)
-if ":" in host:
-    host = "[%s]" % host
-ctx = ssl.create_default_context()
-ctx.check_hostname = False
-ctx.verify_mode = ssl.CERT_NONE
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
-problem = ""
-end = time.time() + 30
-while time.time() < end:
-    time.sleep(0.5)
-    try:
-        if not stat.S_ISSOCK(os.stat("/run/srvmon/helper.sock").st_mode):
-            raise OSError("helper socket is missing")
-        opener.open("https://%s:%s/" % (host, port), timeout=5).read(1)
-        try:
-            opener.open("https://%s:%s/api/me" % (host, port), timeout=5)
-            problem = "/api/me answered without a login"
-        except urllib.error.HTTPError as e:
-            if e.code == 401:
-                sys.exit(0)
-            problem = "/api/me answered %d instead of 401" % e.code
-    except Exception as e:
-        problem = str(e)
-print("health check failed: " + problem, file=sys.stderr)
-sys.exit(1)
-EOF
-    then
+    if ! "$CTL" health; then
         show_logs
         die "the services were installed but do not answer correctly (reason above)"
     fi
+    # Disk health is an extra: its failure must not fail the installation.
+    systemctl restart srvmon-smart.timer || warn "the timer srvmon-smart did not start; disk health stays unknown"
+    systemctl start --no-block srvmon-smart.service || true
     say "both services are running and answer correctly"
 fi
 
@@ -392,9 +362,10 @@ if [ "$START" -eq 1 ]; then
     say "                  (the browser warns about the self-signed certificate; see README)"
     say "  Log in with     a Linux account of this machine"
 else
-    say "  Start it with   systemctl enable --now srvmon-helper srvmon"
+    say "  Start it with   systemctl enable --now srvmon-helper srvmon srvmon-smart.timer"
 fi
-say "  Add a sub node  sudo $CTL add-node NAME ADDRESS"
+say "  Add a server    sudo $CTL add-node"
+say "  Check all       sudo $CTL doctor"
 if [ -n "$FW" ] && [ "$OPEN_FW" -eq 0 ]; then
     say ""
     say "The firewall ($FW) is active. If other computers cannot open the page, run:"

@@ -1,12 +1,16 @@
 # srvmon — 여러 대의 서버를 웹에서 보고, 켜고 끄는 프로그램
 
-[English](README.en.md) · [서버 추가 안내](docs/ADD_SERVER.ko.md) · [자세한 설치 설명서](docs/INSTALL.ko.md) · [내부 구조(영문)](docs/ARCHITECTURE.md)
+[English](README.en.md) · [서버 추가 안내](docs/ADD_SERVER.ko.md) · [밖에서 보기](docs/REMOTE_ACCESS.ko.md) · [관리하기](docs/MAINTENANCE.ko.md) · [바뀐 점](CHANGELOG.md) · [자세한 설치 설명서](docs/INSTALL.ko.md) · [내부 구조(영문)](docs/ARCHITECTURE.md)
 
 연구실 서버처럼 **메인노드 1대와 그 아래 묶인 서버 여러 대**를 웹 화면 하나로 관리합니다.
 
 - 브라우저로 메인노드 주소에 들어가 **메인노드의 Linux 계정과 비밀번호**로 로그인합니다. 회원 가입은 없습니다.
 - CPU·메모리·네트워크·디스크·GPU·온도·RAID·실행 중인 프로그램을 봅니다. 지난 기록은 90일 보관합니다(바꿀 수 있음).
 - 관리자는 서버를 **켜기·종료·재시작**하고, 멈춘 프로그램을 끝낼 수 있습니다.
+- 서버가 멈추거나 디스크가 차면 **메일, Slack, Teams, Discord, 텔레그램**으로 알려 줍니다. 같은 문제는 묶어서 보내고, 해결되면 해결됐다고 알립니다. 작업 중인 서버는 "점검 중"으로 표시해 알림을 멈출 수 있습니다.
+- 서버 말고도 **웹 페이지, 포트, 네트워크 장비**가 살아 있는지 점검합니다. 웹 인증서 기간이 끝나 가면 미리 알립니다.
+- 디스크의 고장 징후(SMART)를 읽고, 지금 속도라면 며칠 뒤에 저장 공간이 차는지 계산합니다.
+- 필요하면 [회사·학교 밖에서도](docs/REMOTE_ACCESS.ko.md) 휴대폰 인증 코드를 더해 안전하게 봅니다.
 - Slurm이나 PBS(계산 작업을 줄 세워 돌리는 프로그램)가 있으면 작업 목록도 보여 줍니다. 없어도 됩니다.
 - 한국어/영어, 밝은/어두운 화면을 지원합니다.
 
@@ -107,7 +111,7 @@ sudo /usr/local/bin/srvmonctl add-node n01 192.0.2.11 --mac 00:11:22:33:44:55 --
 
 WOL은 답장이 없는 방식입니다. 화면에 "보냈음"이라고 나와도 켜졌다는 뜻은 아니니 잠시 뒤 상태를 보세요.
 
-이미 추가한 노드에 나중에 붙이려면 `/etc/srvmon/srvmon.conf`의 `[node:n01]` 아래에 `mac`이나 `bmc_address`·`bmc_user`·`bmc_password`를 적고 `sudo /usr/local/bin/srvmonctl restart`를 실행합니다.
+이미 추가한 노드에 나중에 붙이려면 `/etc/srvmon/srvmon.conf`의 `[node:n01]` 아래에 `mac`이나 `bmc_address`·`bmc_user`·`bmc_password`를 적고 `sudo /usr/local/bin/srvmonctl reload`를 실행합니다.
 
 **메인노드 자신**의 종료·재시작은 기본으로 막혀 있습니다. 메인노드가 꺼지면 이 화면도 사라져 다시 켤 수 없기 때문입니다. 꼭 필요하면 설정에서 `allow_main_power = yes`로 바꿉니다. 그래도 켜기와 강제 끄기는 되지 않습니다.
 
@@ -127,10 +131,15 @@ WOL은 답장이 없는 방식입니다. 화면에 "보냈음"이라고 나와�
 
 ## 5. 잘 안 될 때
 
-먼저 이 두 가지를 보세요.
+먼저 이 명령을 실행하세요. 프로그램, 설정, 저장 공간, 서버 연결, 알림을 한꺼번에 살펴보고 **무엇을 하면 되는지** 알려 줍니다.
 
 ```sh
-sudo /usr/local/bin/srvmonctl check
+sudo /usr/local/bin/srvmonctl doctor
+```
+
+더 자세한 기록:
+
+```sh
 sudo journalctl -u srvmon -u srvmon-helper -n 50
 ```
 
@@ -139,26 +148,32 @@ sudo journalctl -u srvmon -u srvmon-helper -n 50
 | 페이지가 안 열림 | 주소가 `https://`로 시작하는지, 메인노드 방화벽에서 포트가 열려 있는지 |
 | 비밀번호가 맞는데 로그인이 안 됨 | 그 계정으로 메인노드에 SSH 로그인이 되는지, `allow_groups`에 막히지 않는지, 셸이 `/etc/shells`에 있는지. 여러 번 틀렸다면 10분 기다리기 |
 | 전원 버튼을 쓸 수 없음 | 계정이 `wheel`이나 `sudo` 그룹인지(`id 계정`). 그룹을 바꿨으면 다시 로그인 |
-| 노드가 "응답 없음" | `srvmonctl check`에 나오는 이유. 세 번 연속 실패하면 "응답 없음"이 되므로 30초쯤 걸림 |
+| 노드가 "응답 없음" | `srvmonctl doctor`에 나오는 이유. 세 번 연속 실패하면 "응답 없음"이 되므로 30초쯤 걸림 |
 | "SSH host key has changed" | 서버를 다시 설치했다면 정상. `remove-node` 뒤 `add-node`를 다시 실행. 그런 일이 없었다면 다른 컴퓨터가 흉내 내는 것일 수 있으니 먼저 확인 |
 | "sudo rule … is missing" | "상태 보기만"으로 추가한 서버. [종료 권한 바꾸기](docs/ADD_SERVER.ko.md#종료-권한-바꾸기) 참고 |
 | 강제 끄기가 안 보임 | 메인노드에 `ipmitool`이 있는지, 노드에 `bmc_address`가 적혀 있는지 |
 | GPU가 안 보임 | 그 노드에서 `nvidia-smi`가 되는지. NVIDIA GPU만 지원 |
 | 처음 몇 초 동안 수치가 `–` | 정상. 사용률은 두 번 재야 계산됨. 모르는 값은 0이 아니라 `–`로 표시 |
 
-## 6. 업데이트와 삭제
+## 6. 알림, 백업, 업데이트, 삭제
 
-```sh
-cd srvmon && git pull && sudo ./install.sh      # 업데이트: 설정·열쇠·인증서·기록은 그대로
-sudo ./uninstall.sh                              # 삭제: 설정과 기록은 남김
-sudo ./uninstall.sh --purge                      # 설정·기록·계정까지 모두 삭제
-```
+| 하고 싶은 일 | 명령 |
+|---|---|
+| 알림 켜기 | `/etc/srvmon/srvmon.conf`의 `[notify]`를 채우고(줄마다 설명 있음) `sudo /usr/local/bin/srvmonctl reload` |
+| 알림이 오는지 시험 | `sudo /usr/local/bin/srvmonctl notify-test` |
+| 웹 페이지·포트·장비 점검 추가 | `sudo /usr/local/bin/srvmonctl add-check` (하나씩 물어봄) |
+| 백업 / 되돌리기 | `sudo /usr/local/bin/srvmonctl backup` / `... restore 파일` |
+| 업데이트 | `sudo /usr/local/bin/srvmonctl update --pull` (잘못되면 이전 버전으로 스스로 되돌림) |
+| 삭제(설정과 기록은 남김) | `sudo /opt/srvmon/uninstall.sh` |
+| 완전히 삭제 | `sudo /opt/srvmon/uninstall.sh --purge` |
+
+1.1 이하에서 처음 올릴 때만 `cd srvmon && git pull && sudo ./deploy/srvmonctl update .`를 쓰세요. 매달 할 일과 서버 옮기기는 [관리하기](docs/MAINTENANCE.ko.md)에 있습니다.
 
 메인노드에서 지워도 하부 노드에는 계정과 열쇠가 남습니다. 삭제하기 **전에** `remove-node`로 한 대씩 빼면서 화면에 나오는 두 줄을 실행하면 그것까지 지워집니다.
 
 ## 7. 어디서 시험했나
 
-`tests/e2e/run.sh`가 컨테이너(가상으로 나눈 작은 Linux) 3대로 설치, 로그인, 모니터링, 전원 명령 전달, 노드 장애, 업데이트, 삭제까지 자동으로 확인합니다.
+`tests/e2e/run.sh`가 컨테이너(가상으로 나눈 작은 Linux) 3대로 설치, 로그인, 모니터링, 전원 명령 전달, 노드 장애와 알림, 프록시를 통한 외부 접속, 백업과 되돌리기, 1.1에서 업데이트, 실패한 업데이트 되돌리기, 삭제까지 자동으로 확인합니다.
 
 | 운영체제 | 메인노드 | 하부 노드 |
 |---|---|---|
@@ -167,7 +182,7 @@ sudo ./uninstall.sh --purge                      # 설정·기록·계정까지 
 | Ubuntu 22.04 | 자동 시험 통과 | 자동 시험 통과 |
 | CentOS 7 | 서비스 실행은 시험 못 함 | 준비·접속·정보 수집만 확인 |
 
-**아직 시험하지 못한 것:** 실제 서버의 전원 끄기·켜기(시험에서는 명령이 도착하는지까지만 확인하고 IPMI는 모의 장치를 썼습니다), SELinux가 켜진 서버, `--open-firewall`, LDAP, 노드 수십 대 규모. 중요한 서버에 쓰기 전에 꺼도 되는 노드 한 대로 먼저 확인하세요.
+**아직 시험하지 못한 것:** 실제 서버의 전원 끄기·켜기(시험에서는 명령이 도착하는지까지만 확인하고 IPMI는 모의 장치를 썼습니다), SELinux가 켜진 하부 서버, `--open-firewall`, LDAP, 노드 수십 대 규모, 실제 Slack·Teams·Discord·텔레그램과 메일 서버(모의 서버로만 확인), 실제 Cloudflare 터널과 인터넷 공개, 실제 디스크의 SMART. 중요한 서버에 쓰기 전에 꺼도 되는 노드 한 대로 먼저 확인하세요.
 
 ## 8. 기존 HPC 관리 프로그램과 무엇이 다른가
 
@@ -175,7 +190,7 @@ sudo ./uninstall.sh --purge                      # 설정·기록·계정까지 
 
 | 기능 | srvmon |
 |---|---|
-| 노드 상태, 기록, 사용량 보고서, 경고 표시 | 있음 |
+| 노드 상태, 기록, 사용량 보고서, 알림(메일·메신저) | 있음 |
 | 켜기·종료·재시작·강제 끄기, 프로그램 끝내기 | 있음 |
 | 작업 목록(Slurm, PBS) | 보기만 |
 | 작업 제출·취소 | **없음** |
@@ -183,7 +198,23 @@ sudo ./uninstall.sh --purge                      # 설정·기록·계정까지 
 | 웹 터미널, VNC(원격 화면), 파일 탐색기 | **없음** (SSH 사용) |
 | 계산 프로그램(솔버)·라이선스 관리 | **없음** |
 | 방화벽 설정 | **없음** |
-| 메일·문자 알림 | **없음** (화면에만 표시) |
+| 문자(SMS) 알림 | **없음** |
+
+## 9. 다른 모니터링 프로그램이 더 나은 경우
+
+널리 쓰이는 프로그램들은 srvmon보다 훨씬 많은 일을 합니다. 그만큼 설치하고 배울 것도 많습니다. srvmon은 **서버 몇 대에서 수십 대를 Linux 명령에 익숙하지 않은 사람도 함께 보고, 켜고 끄는** 경우에 맞습니다. 아래에 해당하면 그쪽을 쓰세요.
+
+| 프로그램 | 이런 경우에는 이쪽이 낫습니다 | srvmon과 다른 점 |
+|---|---|---|
+| **Zabbix** | 수백 대 이상, Windows, SNMP로 읽는 네트워크 장비, 담당자별 단계적 알림, 자동 발견 | 데이터베이스와 서버 프로그램이 필요하고, 보통 서버마다 에이전트(상주 프로그램)를 설치 |
+| **Prometheus + Grafana** | 직접 만든 프로그램의 수치까지 모으고, 화면을 마음대로 만들고, 식으로 분석 | 수집·저장·화면·알림이 각각 다른 프로그램. 화면과 알림 규칙을 직접 구성 |
+| **Netdata** | 1초 단위의 아주 자세한 수치, 미리 만들어진 많은 경고 | 서버마다 에이전트 설치 |
+| **Uptime Kuma** | 웹사이트·서비스가 살아 있는지만 여러 곳 점검, 90가지가 넘는 알림 서비스, 공개용 상태 페이지 | Docker나 Node.js 필요. 서버 속 CPU·메모리를 보는 용도가 아님 |
+| **Nagios** | 이미 만들어 둔 Nagios 플러그인이 많은 조직 | 설정 파일을 많이 다룸 |
+
+**함께 쓸 수도 있습니다.** 설정의 `[metrics]`에 긴 비밀 값을 넣으면 Prometheus가 srvmon의 수치를 가져갈 수 있습니다(`/metrics`, 기본은 꺼짐). 화면과 전원은 srvmon으로, 긴 분석은 Grafana로 나누는 방식입니다.
+
+srvmon에 **없는 것**: 사용자 정의 화면과 수치, 로그 수집, Windows·SNMP, 여러 메인 서버를 묶는 이중화, 1초 단위 측정. 메인 서버가 멈추면 감시와 알림도 멈춥니다. 중요하다면 다른 곳에서 메인 서버의 `/healthz` 주소를 점검하게 하세요(예: Uptime Kuma).
 
 ## 라이선스
 

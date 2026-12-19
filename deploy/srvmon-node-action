@@ -4,6 +4,7 @@
 #
 #   srvmon-node-action shutdown | reboot
 #   srvmon-node-action kill PID STARTTICKS TERM|KILL
+#   srvmon-node-action smart          (reads disk health, changes nothing)
 #
 # Every argument is checked. "srvmon: accepted" on stdout tells the main node that the request
 # was really taken, even if the connection drops straight afterwards.
@@ -44,8 +45,43 @@ power() {           # $1 = shutdown|reboot, $2 = systemctl verb, $3 = shutdown(8
     exit 0
 }
 
+SYSBLOCK=/sys/block
+empty_usb() {       # a slot, not a disk: card reader, virtual drive of a remote console. Size 0 alone is
+                    # not enough to leave a disk out: a failed one can report that as well.
+    [ "$(cat "$SYSBLOCK/$1/size" 2>/dev/null)" = 0 ] || return 1
+    case "$(readlink -f "$SYSBLOCK/$1")" in */usb[0-9]*) return 0 ;; esac
+    return 1
+}
+
+smart() {           # health of every whole disk; "@@end" alone if smartctl is missing, "@@cut" before
+                    # it if there was no time for all of them: the rest is then unread, not gone
+    if command -v smartctl >/dev/null 2>&1; then
+        count=0
+        for dev in $(lsblk -dnro NAME,TYPE 2>/dev/null | sed -n 's/ disk$//p'); do
+            case "$dev" in
+                ''|*[!A-Za-z0-9_-]*|-*|zram*|loop*|ram*|nbd*|rbd*|drbd*) continue ;;
+            esac
+            [ -b "/dev/$dev" ] || continue
+            empty_usb "$dev" && continue
+            count=$((count + 1))
+            if [ "$count" -gt 64 ] || [ "$(now)" -ge "$STOP_AT" ]; then
+                echo "@@cut"
+                break
+            fi
+            echo "@@disk $dev"
+            # "standby": a sleeping disk is left asleep. The exit code carries warnings, so it is ignored.
+            timeout -k 2 8 smartctl -n standby -i -H -A "/dev/$dev" </dev/null 2>/dev/null | head -c 65536 | sed 's/^@@/ @@/'
+            echo
+        done
+    fi
+    echo "@@end"
+    exit 0
+}
+
+now() { date +%s; }
+
 [ "$(id -u)" = 0 ] || die "must run as root (sudo rule missing?)" 3
-[ $# -ge 1 ] || die "usage: shutdown | reboot | kill PID STARTTICKS TERM|KILL" 2
+[ $# -ge 1 ] || die "usage: shutdown | reboot | smart | kill PID STARTTICKS TERM|KILL" 2
 
 case "$1" in
     shutdown)
@@ -55,6 +91,11 @@ case "$1" in
     reboot)
         [ $# -eq 1 ] || die "reboot takes no arguments" 2
         power reboot reboot -r
+        ;;
+    smart)
+        [ $# -eq 1 ] || die "smart takes no arguments" 2
+        STOP_AT=$(($(now) + 45))
+        smart
         ;;
     kill)
         [ $# -eq 4 ] || die "kill needs PID STARTTICKS TERM|KILL" 2

@@ -103,3 +103,110 @@ WOL success text must say "sent", not "powered on".
 ## Accepted limits
 - The web process handles passwords at login, so a full compromise of it is serious. With `allow_main_power = yes` it could also shut
   down the main node, and it can always ask the helper to end a main-node process. It cannot run arbitrary commands as root.
+
+# Contract additions in 1.2
+Every new feature is off or harmless without configuration; a 1.1 conf must work unchanged. Standard library only, as before.
+
+## Configuration
+```
+[notify]   min_level = warn|crit (crit) · repeat_hours (24, 0 = never) · language = ko|en (ko) · link = URL shown in messages
+           smtp_host smtp_port smtp_security = starttls|tls|none smtp_user smtp_password mail_from mail_to (list)
+           webhook_kind = slack|teams|discord|generic  webhook_url · telegram_token telegram_chat
+[check:NAME] kind = http|tcp|ping · target · label · interval (60) · timeout (10) · expect_status (200-399) · verify_tls = yes · cert_warn_days (21)
+[proxy]    trusted (list of IP/CIDR; empty = no proxy) · client_ip_header = X-Forwarded-For|X-Real-IP|CF-Connecting-IP
+           public_host (list) · read_only = yes
+[auth]     totp = off|external|always (off)
+[metrics]  token (empty = /metrics is 404; at least 24 characters)
+[node:X], [main]: warn_cpu warn_mem warn_disk crit_disk warn_temp override [monitor]
+```
+Secrets (smtp_password, webhook_url, telegram_token, metrics token) never appear in logs, API replies, argv or error texts.
+`systemctl reload srvmon` (SIGHUP) re-reads the conf without ending sessions; an invalid conf is logged and the old one stays.
+
+## Modules (owner in brackets)
+- `events.py` [collect]: `Events(path, cfg)`: `.update(nodes, checks, now)` after each round: opens an event after 2 consecutive bad rounds, closes it after 3 good ones;
+  one event per (node or check, key); survives a restart. `.list(state, days)`, `.ack(id, user, note)`, `.set_maintenance(names, until, user, reason)`, `.maintenance()`.
+  Calls `on_change(event, kind)` with kind `opened|worse|reminder|resolved`. Nothing is sent for a target under maintenance or, except `worse`/`resolved`, once acknowledged.
+- `checks.py` [collect]: `Checks(cfg)`: `.start() .stop() .snapshot()`; own small pool; redirects are followed at most 3 times; never sends credentials.
+- `promtext.py` [collect]: `render(nodes, checks) -> str` (Prometheus text format 0.0.4, names `srvmon_*`, labels escaped).
+- `notify.py` [web]: `Notifier(cfg)`: `.send(event, kind)` only queues (bounded); one worker, retry with back-off, groups everything within 30 s into one message,
+  rate limit; `.test() -> [{channel, ok, message}]`; `.status()`. A dead mail server must never delay polling or the web pages.
+- `totp.py` [web]: RFC 6238 (SHA-1, 6 digits, 30 s, +-1 step, each code once). Secrets in `/etc/srvmon/totp/USER` root 0600, read only by the helper.
+- `srvmon-node-action smart` [web owns the script]: prints `smartctl` health per disk; read-only. On the main node `srvmon-smart.timer` (root, oneshot, every 6 h)
+  writes `/run/srvmon-smart/smart.txt`; on sub nodes the collector calls it through sudo every 6 h. Missing = null, never an error.
+
+## Node JSON additions
+`fs[].full_in_days`: number|null (needs >= 3 days of history, a steady rise, <= 90 days) · `gpus[].procs: [{pid,user,mem}]`|null ·
+`disks: [{name,model,health:"ok|warn|failing|unknown",temp,wear_pct,hours}]`|null · `maintenance: {until,user,reason}`|null
+
+## API additions
+- `GET /api/events?state=open|all&days=N` -> `{events:[{id,target,kind:"node|check",key,level,text,started,ended,ack:{user,time,note}|null}]}`
+- `POST /api/events/ID/ack {note}` · `POST /api/maintenance {targets:[..], minutes (0 = end, max 43200), reason}` admin
+- `GET /api/checks` -> `{checks:[{name,label,kind,target,state:"up|down|unknown",since,ms,status,cert_days,error,up_pct_30d}]}` (target without user info or query)
+- `GET /api/settings` admin, no secrets: which channels are configured, last delivery result per channel, proxy, totp, metrics on/off, versions
+- `POST /api/notify/test` admin
+- `GET /api/report` users[] += `gpu_hours`; nodes[] += nothing
+- `GET /api/me` += `external: bool`, `read_only: bool`
+- `GET /healthz` no login: `ok` 200, or `stale` 503 when no poll round finished within 3 intervals. No other detail.
+- `GET /metrics` `Authorization: Bearer TOKEN`; never through the proxy.
+
+## Access through a reverse proxy
+A request whose TCP peer is in `trusted` came through the proxy, whatever its headers say. Then: the client address is the right-most untrusted
+entry of `client_ip_header` (missing or malformed = 400); Host and Origin must match `public_host`; login throttling uses that client address;
+`external` = true. From any other peer these headers are ignored and `public_host` is not accepted.
+With `read_only = yes` (default) external sessions get 403 `read_only` for power, kill, maintenance, ack and notify test, also for administrators.
+A session is bound to the side (external or not) on which it was created.
+TOTP: with `external`, external logins need `otp`. The right password without a code gives 401 `otp_required`; a user without a secret gets 401 `otp_not_set_up`.
+Both are counted by the throttle. The helper checks password and code together and enforces `totp = always` itself.
+The site must never be reachable from the internet with the Linux password alone: `check` fails loudly when `public_host` is set while `totp = off`.
+
+## Interfaces between the 1.2 modules
+- SMART text (`srvmon-node-action smart` and `/run/srvmon-smart/smart.txt`): per whole disk a line `@@disk NAME`, then the unmodified output of
+  `smartctl -n standby -i -H -A /dev/NAME` (any exit code); last line `@@end`. If there was no time for all disks (45 s in total; 64 disks at most), `@@cut` comes
+  before `@@end`: disks not listed are then unread, not gone. The collector keeps what it knew of them and sets Node JSON `disks_cut: true`. Without smartctl only `@@end`. smart.txt is world-readable and replaced by rename.
+  The script contains the case label `smart)`; the collector looks for it before it calls sudo, so older nodes never see a refused sudo call.
+- Wiring in `web.main`: `events = Events(data_dir/events.db, cfg)`, `checks = Checks(cfg)`, `events.on_change = notifier.send` (event, kind; called outside locks),
+  `poller.attach(events, checks)`. Start checks, then poller; stop poller, checks, events (`close`), history (`close`). Reload: `poller`, `checks`, `events` `.reload(cfg)`.
+- `poller.last_round()` -> epoch|None. `events.set_maintenance(names, until, user, reason)`: until = epoch, 0/None ends. `events.ack(id, user, note)` -> event|None.
+- Settings: `cfg.checks` (objects with the [check] keys as attributes; `expect_status` is a string such as `200-399,401`), `cfg.notify_repeat_hours`,
+  `node.warn_cpu|warn_mem|warn_disk|crit_disk|warn_temp` = int|None. Events passes every level on; `min_level` is the notifier's job.
+- `gpu_hours` = hours a GPU was **held**: a compute process of the user was on it in two polls in a row, whether the GPU was busy or idle.
+  Users on the same GPU share its time in proportion to their GPU memory (equally if that is unknown), so one GPU never gives more than one hour
+  per hour. It is not utilisation, leaves out graphics processes, and misses the interval in which a process starts or ends. null = no GPU time recorded in the range.
+- collect.sh `gpu` rows end with the GPU's UUID; then `apps ok` (the process list was readable) and one `app UUID, pid, MiB` line per compute process.
+  `gpus[].procs` is null without `apps ok`, and [] if nothing runs.
+- `alerts[]` += `key`, stable and without changing numbers: `down cpu mem temp gpu_temp:INDEX disk:MOUNT disk_forecast:MOUNT raid:NAME smart:DISK procs_cut`;
+  checks: `down cert`. `fs[]` += `avail` (bytes). Checks JSON += `checked` (epoch of the last result) and `alerts`. `disk_forecast` warns at 7 days or less.
+- `full_in_days`: median slope over the last 14 days (hourly values) since the last large deletion (5 %) or change of size; null unless every third of that time rises at a similar rate.
+- Events: a silent node or a value that could not be read leaves its events as they are. An item gone from the data of a node that answers ends its
+  event after 24 h as `lost` (not a `crit` smart/raid one, see below). Event JSON += `closable`: gone for 3 rounds, or not readable for 24 h; the text then
+  ends with " (no longer reported)". `close_event` returns the event, or null if it is not open or not closable; it sends `lost`.
+  Events of targets removed from the conf end as `lost` without a message.
+  Ended less than 10 minutes ago and back = the same event. `worse` is repeated only after an hour at the lower level.
+- SMART is asked again after 7 days only if the node has no `smart` command or sudo refuses; after any other failure in an hour. A failed or missing reading
+  changes nothing for 24 h, then `disks` is null. A disk that gives no answer keeps its bad news without limit, good news for 24 h.
+- `history.db` keeps processor and GPU time per user in `usage` (numbered names, milliseconds; per minute for 3 days, then per hour, so ranges reaching
+  further back start at a full hour). `user_cpu`/`user_gpu` of older versions are moved there in the background; reports read both until that is done.
+- `poller.stop()` takes at most 4 s, `checks.stop()` 2 s, `history.close()` normally well under 1 s. Commands still running are killed.
+- Databases in `data_dir`: `history.db`, `events.db`, `checks.db`. Availability counts only results, not times when srvmon was off or could not check.
+- Redirects of http checks may lead to public addresses or to the same kind of network as the configured address, never from outside into an internal one.
+
+## As built (1.2 web side)
+- Conf: `[auth] totp_dir` (/etc/srvmon/totp), `helper_state` (/var/lib/srvmon-helper, root 0700: used codes). `[proxy] trusted` and `public_host` must be set together.
+- Helper `auth` += `otp`, `external`, `require_otp`; errors `otp_required`, `otp_not_set_up`. Power re-authentication takes `otp` too.
+- Error codes: 403 `bad_host`, 400 `bad_proxy`, 404 `unknown_event`, 429 `busy`. A wrong code is `bad_credentials` at login, `bad_password` for power.
+- Acknowledging is admin-only. Replies: ack `{ok, event}`, maintenance `{ok, until}`, notify test `{results}`.
+- The helper rereads its conf on SIGHUP: after a change in `[auth]` or `[power]` reload both units.
+- With `trusted = 127.0.0.1`, everything from that address counts as outside: `https://localhost` and SSH tunnels to it are refused (`/healthz` still answers),
+  and local accounts can claim any visitor address, so per-address login limits do not hold for them (password and code are still needed).
+- Event end: kind `lost` (not `resolved`) when the item vanished from the data instead of getting better: "no longer reported, not confirmed as solved", sent even when
+  acknowledged. Event JSON += `outcome`: `solved|lost|null`. A `crit` smart or raid event never ends by itself as `lost`: it stays open until an administrator
+  closes it (`POST /api/events/ID/close {note}`, admin, not outside; `Events.close_event(id, user, note)`, only for items no longer reported) or it is measured healthy.
+- `Notifier` keeps undelivered messages in `data_dir/notify-queue.json` (0600, atomic, bounded; no secrets) and continues after a restart.
+- `GET /api/me` += `password_warning`: epoch of the latest finding that somebody seems to know this user's password (right password, at least
+  3 wrong one-time codes in a row), else null. Always null in outside sessions. It ends when the password is changed or after 30 days. Kept in
+  `data_dir/password-warnings.json` (0600) with the shadow change day at the time of the finding; only a later day counts as changed, so a second
+  change on one day, and accounts not in /etc/shadow (LDAP), keep the warning for the 30 days.
+- Helper op `{"op":"password_day","user"}` -> `{ok, day|null}` (last password change in days since 1970). Wrong-code replies carry `user` and `password_day`.
+- Files in `data_dir` also: `known-addresses.json` (0600, from where each user has signed in before).
+- Notification kinds += `lost`; `pam_service` must be `srvmon` or start with `srvmon`.
+- Login failures from outside and from inside are counted separately, in the web process and in the helper: outside failures never block inside sign-ins.

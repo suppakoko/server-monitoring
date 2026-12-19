@@ -6,7 +6,7 @@ const ACTIONS = ['on', 'shutdown', 'reboot', 'off', 'reset'];
 const FORCED = ['off', 'reset'];
 
 const state = {
-  booted: false, me: null, site: prefs.get('site', ''), loginMsg: null, loginBusy: false,
+  booted: false, me: null, site: prefs.get('site', ''), loginMsg: null, loginBusy: false, otp: false, pastAll: false, testing: false, tested: null,
   tab: 'home', open: null, menu: null,
   snap: null, snapAt: null, failing: null, checked: {},
   filter: '', show: 'all', view: prefs.get('home_view', 'cards'),
@@ -44,7 +44,7 @@ async function api(path, body, opts) {
   if (res.ok && data !== null) return data;
   const code = (data && data.error) || 'unknown';
   if (res.status === 401 && data && data.site) rememberSite(data.site);
-  if (res.status === 401 && code !== 'bad_password' && !opts.quiet) signedOut(t('sessionEnded'));
+  if (res.status === 401 && !['bad_password', 'otp_required', 'otp_not_set_up'].includes(code) && !opts.quiet) signedOut(t('sessionEnded'));
   if (res.status === 403 && code !== 'forbidden' && body !== undefined && !opts.retried && state.me) {
     // Signed in again in another tab: the token changed. A refused request ran nothing, so one retry is safe.
     const me = await api('/api/me');
@@ -103,9 +103,9 @@ function signedOut(message) {
   if (!state.me && state.booted) return;
   clearTimeout(pollTimer);
   const main = nodes().find(isMain);
-  if (message && isAdmin() && state.tab === 'add') message = L('서버를 추가하면 이 프로그램이 다시 시작되어 로그인이 풀립니다. 정상입니다. 다시 로그인하면 서버 추가 화면으로 돌아갑니다.', 'Adding a server restarts this program, which signs you out. That is normal. Sign in again to return to the Add a server page.');
+  if (message && isAdmin() && state.tab === 'add') message = L('로그인이 풀렸습니다. 다시 로그인하면 서버 추가 화면으로 돌아갑니다.', 'You were signed out. Sign in again to return to the Add a server page.');
   else if (message && main && track.waiting(main.name)) message = L('메인 서버가 다시 시작되어 로그인이 풀렸습니다. 다시 로그인하세요.', 'The main server was restarted, so you were signed out. Please sign in again.');
-  Object.assign(state, { me: null, snap: null, failing: null, loginMsg: message || null, menu: null, pwError: null, checked: {} });
+  Object.assign(state, { me: null, snap: null, failing: null, loginMsg: message || null, menu: null, pwError: null, checked: {}, otp: false, tested: null });
   state.selected.clear(); state.override.clear();
   clearResources();
   modal.close(true);
@@ -114,19 +114,27 @@ function signedOut(message) {
 }
 async function signIn(form) {
   const username = form.username.value.trim(), password = form.password.value;
-  if (!username || !password) { state.loginMsg = t('enterBoth'); render(); return; }
+  const otp = state.otp ? form.otp.value.replace(/\s/g, '') : null;
+  if (!username || !password) { state.otp = false; state.loginMsg = t('enterBoth'); render(); return; }
+  if (state.otp && !/^\d{6}$/.test(otp)) { state.loginMsg = L('숫자 6자리를 모두 입력하세요.', 'Enter all 6 digits.'); render(); form.otp.focus(); return; }
   state.loginBusy = true; state.loginMsg = null; render();
   try {
-    const me = await api('/api/login', { username, password }, { quiet: true, timeout: 40000 });
+    const me = await api('/api/login', otp ? { username, password, otp } : { username, password }, { quiet: true, timeout: 40000 });
     form.password.value = '';
     let more = {};
     try { more = await api('/api/me', undefined, { quiet: true }); } catch (e) { /* the login answer is enough to go on */ }
     if (more.site) rememberSite(more.site);
     state.me = Object.assign(me, more);
-    state.loginBusy = false;
+    state.loginBusy = false; state.otp = false;
     readHash(); render(); poll();
   } catch (e) {
     state.loginBusy = false;
+    if (e.code === 'otp_required' && !state.otp) { state.otp = true; render(); $('otp').focus(); return; }          // the password was right: one more step
+    if (state.otp && ['bad_credentials', 'network', 'timeout', 'otp_required'].includes(e.code)) {
+      state.loginMsg = e.code === 'bad_credentials' || e.code === 'otp_required' ? L('숫자가 맞지 않거나 이미 쓴 숫자입니다. 앱에 새 숫자가 나오면 그 숫자를 입력하세요. 계속 안 되면 휴대전화의 시계가 맞는지 보세요.', 'The code is wrong or was already used. Wait for the next one and enter it. If it keeps failing, check the clock of your phone.') : errorText(e);
+      render(); form.otp.value = ''; form.otp.focus(); return;
+    }
+    state.otp = false;
     state.loginMsg = errorText(e).replace(L(' 아무 명령도 실행하지 않았습니다.', ' No command was run.'), '');
     render();
     form.password.value = ''; form.password.focus();
@@ -142,13 +150,14 @@ async function signOut() {
 /* ---------- navigation: #tab or #tab/server ---------- */
 const OLD_TABS = { monitor: 'home', status: 'problems', report: 'usage', audit: 'history' };
 const ADMIN_TABS = ['power', 'history', 'add'];
+const HIDDEN_TABS = () => (isAdmin() ? ['settings'] : []);      // reached from the name menu, not from the main menu
 function tabs() {
   return ['home', 'jobs', 'problems', 'usage', 'power', 'history', 'add', 'help'].filter((x) => (isAdmin() || !ADMIN_TABS.includes(x)) && (x !== 'jobs' || isAdmin() || scheduler() || (jobsData().data || {}).error));
 }
 function readHash() {
   let [tab, node] = location.hash.slice(1).split('/');
   tab = OLD_TABS[tab] || tab;
-  state.tab = tab === 'jobs' || tabs().includes(tab) ? tab : 'home';      // whether there is a scheduler may not be known yet
+  state.tab = tab === 'jobs' || tabs().concat(HIDDEN_TABS()).includes(tab) ? tab : 'home';      // whether there is a scheduler may not be known yet
   let name = null;
   try { name = node ? decodeURIComponent(node) : null; } catch (e) { /* bad link */ }
   if (name !== state.open) { state.open = name; state.procFilter = ''; state.procAll = state.procSystem = false; }
@@ -194,8 +203,8 @@ function render() {
   if (!state.booted) return;
   document.title = state.site || t('appName');
   if (!state.me) { patch($('app'), loginPage()); return; }
-  const page = { home: homeTab, jobs: jobsTab, problems: problemsTab, usage: usageTab, power: powerTab, history: historyTab, add: addTab, help: helpTab }[state.tab];
-  patch($('app'), header(), h('main', { key: 'main-' + state.tab, class: state.failing ? 'stale' : null }, state.failing && staleNotice(), page()));
+  const page = { home: homeTab, jobs: jobsTab, problems: problemsTab, usage: usageTab, power: powerTab, history: historyTab, add: addTab, help: helpTab, settings: settingsTab }[state.tab];
+  patch($('app'), header(), h('main', { key: 'main-' + state.tab, class: state.failing ? 'stale' : null }, outsideNotice(), state.failing && staleNotice(), page()));
   renderDrawer();
 }
 function staleNotice() {
@@ -208,25 +217,36 @@ const waiting = () => (state.failing ? null : empty(t('loading')));
 const themeChoice = () => segmented(t('theme'), ['auto', 'light', 'dark'].map((v) => [v, t('theme_' + v)]), prefs.get('theme', 'auto'), (v) => { prefs.set('theme', v); applyTheme(v); render(); });
 const langChoice = () => segmented(t('language'), [['ko', '한국어'], ['en', 'English']], lang, (l) => { setLang(l); render(); });
 
+/* Second step. The first form stays in the page, hidden, so that nothing has to be typed twice. */
+function otpStep() {
+  return h('div', { class: 'otp', key: 'otp-step' }, h('p', null, h('b', null, L('한 단계 더 남았습니다.', 'One more step.')), ' ', L('휴대전화의 인증 앱(Google Authenticator 등)을 열어, 이 서버 이름 아래에 나오는 숫자 6자리를 입력하세요.', 'Open the authenticator app on your phone (Google Authenticator or similar) and enter the 6 digits shown for this server.')),
+    state.loginMsg && notice('bad', state.loginMsg),
+    h('label', { for: 'otp' }, L('인증 앱의 숫자 6자리', '6-digit code')),
+    h('input', { key: 'otp', id: 'otp', name: 'otp', class: 'code-input', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 7, spellcheck: 'false' }),
+    h('button', { type: 'submit', class: 'primary', disabled: state.loginBusy }, t(state.loginBusy ? 'loggingIn' : 'login')),
+    button(L('처음으로 돌아가기', 'Back to the start'), () => { state.otp = false; state.loginMsg = null; $('password').value = ''; render(); $('username').focus(); }, 'link'),
+    h('p', { class: 'muted small' }, L('숫자는 30초마다 바뀝니다. 휴대전화를 잃어버렸거나 앱을 지웠다면 담당자에게 다시 등록해 달라고 하세요.', 'The code changes every 30 seconds. If you lost the phone or removed the app, ask the person in charge to set it up again.')));
+}
 function loginPage() {
   return h('div', { class: 'login', key: 'login' },
     h('form', { class: 'card', novalidate: true, onsubmit: (e) => { e.preventDefault(); if (!state.loginBusy) signIn(e.target); } },
       h('img', { src: 'favicon.svg', alt: '', width: 44, height: 44 }),
       h('h1', null, state.site || t('appName')),
-      h('p', { class: 'muted' }, t('loginIntro')),
-      state.loginMsg && notice('bad', state.loginMsg),
+      state.otp && otpStep(),
+      h('div', { class: 'first-step', key: 'first-step', hidden: state.otp }, h('p', { class: 'muted' }, t('loginIntro')),
+      !state.otp && state.loginMsg && notice('bad', state.loginMsg),
       h('label', { for: 'username' }, t('userId')),
-      h('input', { id: 'username', name: 'username', autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false' }),
+      h('input', { key: 'username', id: 'username', name: 'username', autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false' }),
       h('label', { for: 'password' }, t('password')),
-      h('input', { id: 'password', name: 'password', type: 'password', autocomplete: 'current-password' }),
-      h('button', { type: 'submit', class: 'primary', disabled: state.loginBusy }, t(state.loginBusy ? 'loggingIn' : 'login')),
-      h('p', { class: 'muted small' }, L('비밀번호를 잊었다면 이 서버를 관리하는 사람에게 물어보세요. 여기서는 바꿀 수 없습니다.', 'Forgot it? Ask the person who manages this server. It cannot be changed here.'))),
+      h('input', { key: 'password', id: 'password', name: 'password', type: 'password', autocomplete: 'current-password' }),
+      !state.otp && h('button', { type: 'submit', class: 'primary', disabled: state.loginBusy }, t(state.loginBusy ? 'loggingIn' : 'login')),
+      h('p', { class: 'muted small' }, L('비밀번호를 잊었다면 이 서버를 관리하는 사람에게 물어보세요. 여기서는 바꿀 수 없습니다.', 'Forgot it? Ask the person who manages this server. It cannot be changed here.')))),
     h('div', { class: 'login-tools' }, langChoice(), themeChoice()));
 }
 
 function toggleMenu(which) { state.menu = state.menu === which ? null : which; render(); }
 function header() {
-  const count = state.snap ? allProblems().filter((p) => p.level !== 'setup').length : 0;
+  const count = state.snap ? openProblems().length : 0;
   return h('header', { class: 'top', key: 'top' },
     h('div', { class: 'top-row' },
       h('button', { type: 'button', class: 'nav-button', 'aria-expanded': String(state.menu === 'nav'), 'aria-controls': 'nav', onclick: () => toggleMenu('nav') }, '☰ ', t('menu')),
@@ -236,6 +256,7 @@ function header() {
         state.menu === 'user' && h('div', { class: 'popup', id: 'user-menu', key: 'user-menu' },
           h('p', null, h('b', null, state.me.user), ' · ', isAdmin() ? t('admin') : L('일반 사용자', 'ordinary user')),
           h('span', { class: 'popup-label' }, '언어 / Language'), langChoice(), h('span', { class: 'popup-label' }, t('theme')), themeChoice(),
+          isAdmin() && h('a', { class: 'popup-link', href: '#settings', onclick: () => { state.menu = null; render(); } }, L('설정 보기 (알림, 외부 접속)', 'Settings (notifications, outside access)')),
           button(t('logout'), signOut, 'wide')))),
     h('nav', { id: 'nav', class: state.menu === 'nav' ? 'open' : null, 'aria-label': t('mainNav') }, tabs().map((x) => h('a', { href: '#' + x, key: 'tab-' + x, 'aria-current': x === state.tab ? 'page' : null, onclick: () => { if (state.menu) { state.menu = null; render(); } } },
       t('tab_' + x), x === 'problems' && count > 0 && h('span', { class: 'count', 'aria-label': L(`${count}건`, `${count} items`) }, count)))));

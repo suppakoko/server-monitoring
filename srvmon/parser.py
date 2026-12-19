@@ -24,10 +24,12 @@ MAX_LINE = 5000                     # longer lines are dropped; a mount point ma
 MAX_PROCS = 20000
 # Sections in the order collect.sh prints them, with the most rows kept of each.
 _ROWS = (("meta", 50), ("stat", 8193), ("loadavg", 1), ("meminfo", 200), ("net", 4096), ("disk", 1024),
-         ("df", 1024), ("gpu", 64), ("temp", 512), ("md", 1024), ("users", 4096), ("failed", 500),
+         ("df", 1024), ("gpu", 2200), ("temp", 512), ("md", 1024), ("users", 4096), ("failed", 500),
          ("proc", MAX_PROCS + 1), ("end", 1))
 _ORDER = {name: i for i, (name, _) in enumerate(_ROWS)}
 MAX_IFACES, MAX_FS, MAX_USERS = 256, 256, 500
+MAX_GPUS, MAX_GPU_PROCS = 64, 256   # processes: per GPU
+MAX_DISKS, MAX_SMART_LINES = 128, 400   # lines: per disk
 
 
 class ParseError(ValueError):
@@ -118,7 +120,7 @@ def parse(text):
         "net": _parse_net(get("net")),
         "disk": _parse_disk(get("disk")),
         "fs": _parse_df(get("df")),
-        "gpus": _parse_gpu(get("gpu")),
+        "gpus": _parse_gpu(get("gpu"), procs),
         "temps": _parse_temp(get("temp")),
         "raid": _parse_md(get("md")),
         "users": sorted({_clean(l.split()[0], 64) for l in get("users")})[:MAX_USERS],
@@ -214,22 +216,44 @@ def _parse_df(lines):
         seen.add(mount)
         # Same definition as df: blocks reserved for root count as neither used nor free.
         out.append({"mount": _clean(mount, 1024), "device": _clean(device), "type": _clean(kind, 64),
-                    "total": total * 1024, "used": used * 1024, "pct": _pct(used, used + avail)})
+                    "total": total * 1024, "used": used * 1024, "avail": avail * 1024, "pct": _pct(used, used + avail)})
     return out
 
 
-def _parse_gpu(lines):
-    out = []
+def _parse_gpu(lines, procs):
+    """GPU rows `index, name, 5 numbers[, uuid]`, then `apps ok` and `app UUID, pid, MiB` rows.
+
+    `procs` of a GPU: compute processes, or None if the list was not available."""
+    out, by_uuid, apps, known = [], {}, [], False
+    owner = {p["pid"]: p["user"] for p in procs.values()}
+    mib = lambda v: None if _between(v, 0, 1e12) is None else int(v * 1048576)
     for line in lines:
+        if line.strip() == "apps ok":
+            known = True
+            continue
         f = [x.strip() for x in line.split(",")]
+        if line.startswith("app "):
+            if len(f) == 3:
+                apps.append((f[0][4:].strip(), _num(f[1], int), mib(_num(f[2]))))
+            continue
+        uuid = f.pop() if f[-1].startswith(("GPU-", "MIG-")) else None
         index = _between(_num(f[0], int), 0, 9999)
-        if len(f) < 7 or index is None:
+        if len(f) < 7 or index is None or len(out) >= MAX_GPUS:
             continue                                # "No devices were found", driver errors
         util, used, total, temp, power = [_num(x) for x in f[-5:]]
-        mib = lambda v: None if _between(v, 0, 1e12) is None else int(v * 1048576)
         util, temp, power = _between(util, 0, 100), _between(temp, -50, 200), _between(power, 0, 100000)
-        out.append({"index": index, "name": _clean(", ".join(f[1:-5])), "util": util, "mem_used": mib(used),
-                    "mem_total": mib(total), "temp": temp, "power": power})
+        gpu = {"index": index, "name": _clean(", ".join(f[1:-5])), "util": util, "mem_used": mib(used),
+               "mem_total": mib(total), "temp": temp, "power": power, "procs": None}
+        by_uuid[uuid] = gpu
+        out.append(gpu)
+    if known:
+        for gpu in out:
+            gpu["procs"] = []
+        for uuid, pid, mem in apps:
+            gpu = by_uuid.get(uuid)
+            if uuid and gpu and pid and pid > 0 and len(gpu["procs"]) < MAX_GPU_PROCS \
+                    and pid not in [p["pid"] for p in gpu["procs"]]:
+                gpu["procs"].append({"pid": pid, "user": owner.get(pid), "mem": mem})
     return out
 
 
@@ -379,10 +403,30 @@ def _processes(prev, cur, dt):
     return procs, users
 
 
+def _gpu_hold(prev, cur, dt):
+    """{user: GPU-seconds held since prev}. A GPU is held while a compute process is on it, busy or
+    idle. Only processes seen there in both samples count. Several users on one GPU share its time in
+    proportion to their GPU memory (equally if that is unknown), so a GPU never gives more than dt."""
+    out = {}
+    if not dt:
+        return out
+    starts = {p["pid"]: p["start"] for p in cur["procs"].values()}
+    before = {g["index"]: {p["pid"] for p in g["procs"] or []} for g in prev["gpus"]}
+    for gpu in cur["gpus"]:
+        there = [p for p in gpu["procs"] or [] if p["user"] and p["pid"] in before.get(gpu["index"], ())
+                 and (p["pid"], starts.get(p["pid"])) in prev["procs"]]
+        weights = [p["mem"] for p in there]
+        if None in weights or not sum(weights):
+            weights = [1] * len(there)
+        for p, weight in zip(there, weights):
+            out[p["user"]] = out.get(p["user"], 0.0) + dt * weight / float(sum(weights))
+    return out
+
+
 def derive(prev, cur):
     """Metrics of `cur`. The keys system..failed_units are Node JSON fields; also returned:
-    `processes`, `procs_total` (None unless the list was cut), `user_cpu` {user: core-seconds}
-    and `dt` seconds, the latter two since `prev`.
+    `processes`, `procs_total` (None unless the list was cut), `user_cpu` {user: core-seconds},
+    `user_gpu` {user: GPU-seconds held} and `dt` seconds, the latter three since `prev`.
     Rates are None without a usable previous sample (first one, reboot, counter reset)."""
     dt = _elapsed(prev, cur)
     old = prev if dt else {}
@@ -410,4 +454,105 @@ def derive(prev, cur):
         "processes": procs,
         "procs_total": cur["procs_total"],
         "user_cpu": user_cpu,
+        "user_gpu": _gpu_hold(prev, cur, dt),
     }
+
+
+# ---------------------------------------------------------------- SMART
+
+class Disks(list):
+    """Disk list. cut: the node had no time for all of its disks, so a missing one may well be there."""
+    cut = False
+
+
+def parse_smart(text):
+    """Disk list from `@@disk NAME` + `smartctl -i -H -A` text per disk (ATA, SAS, NVMe), closed by
+    `@@end`, or by `@@cut` and `@@end` if not every disk was read. None if there is no such text or no disk gave a usable answer. A disk that is listed but
+    gave none has health "unknown" and nothing else."""
+    disks, lines, ended, cut = [], None, False, False
+    for count, line in enumerate(io.StringIO(text, newline="\n")):
+        line = line.rstrip()
+        if count >= MAX_LINES or ended:
+            break
+        if line.startswith("@@"):
+            lines, ended = None, line == "@@end"
+            f = line.split()
+            if line == "@@cut" or (f[0] == "@@disk" and len(disks) >= MAX_DISKS):
+                cut = True
+            elif len(f) == 2 and f[0] == "@@disk":
+                lines = []
+                disks.append((_clean(f[1].replace("/dev/", ""), 64), lines))
+        elif lines is not None and len(line) <= 500 and len(lines) < MAX_SMART_LINES:
+            lines.append(line)
+    if not ended:
+        return None
+    out, seen = Disks(), set()
+    out.cut = cut
+    for name, lines in disks:
+        disk = _smart_disk(name, lines)
+        if name not in seen:
+            seen.add(name)
+            out.append(disk)
+    return out if any(d[k] is not None for d in out for k in ("model", "temp", "wear_pct", "hours")) else None
+
+
+def _lead(text):
+    """Leading integer of "1,234 (Min/Max 1/2)", "35 Celsius", "4%", "20011h+12m"; None otherwise."""
+    m = re.match(r"^[0-9][0-9,]{0,18}", text.strip())
+    return int(m.group(0).replace(",", "")) if m else None
+
+
+def _smart_disk(name, lines):
+    fields, attrs = {}, {}
+    for line in lines:
+        f = line.split(None, 9)
+        if len(f) == 10 and _num(f[0], int) is not None and f[2].startswith("0x"):
+            attr, new = _clean(f[1], 64), (_num(f[3], int), f[8], _lead(f[9]))  # value, when failed, raw
+            old = attrs.get(attr)
+            # Some disks list a name twice (temperature: 194 real, 231 an unused 0). The first is the
+            # standard one; a failure counts wherever it is.
+            attrs[attr] = new if old is None else old if new[1] != "FAILING_NOW" else (old[0], new[1], old[2])
+            continue
+        key, colon, value = line.partition(":")
+        if value.startswith("minutes "):            # SAS: "Accumulated power on time, hours:minutes 123:45"
+            value = value[8:]
+        if colon:
+            fields.setdefault(key.strip().lower(), value.strip())
+
+    def raw(*names):
+        for n in names:
+            if n in attrs and attrs[n][2] is not None:
+                return attrs[n][2]
+        return None
+
+    def field(*names):
+        for n in names:
+            if n in fields and _lead(fields[n]) is not None:
+                return _lead(fields[n])
+        return None
+
+    verdict = fields.get("smart overall-health self-assessment test result", fields.get("smart health status"))
+    health = "unknown"
+    if verdict:
+        health = "ok" if verdict.upper().startswith(("PASSED", "OK")) else "failing"
+    wear = field("percentage used", "percentage used endurance indicator")
+    for n in ("Media_Wearout_Indicator", "Wear_Leveling_Count", "SSD_Life_Left", "Percent_Lifetime_Remain"):
+        if wear is None and n in attrs and _between(attrs[n][0], 0, 100) is not None:
+            wear = 100 - attrs[n][0]                                # normalised: 100 = new
+    flag = re.match(r"^0x([0-9a-fA-F]{1,2})$", fields.get("critical warning", ""))
+    flag = int(flag.group(1), 16) if flag else 0
+    if flag & 0x0d or any(a[1] == "FAILING_NOW" for a in attrs.values()):
+        health = "failing"                          # NVMe: spare used up, unreliable, or read-only
+    if health != "failing" and (
+            flag or (raw("Current_Pending_Sector") or 0) > 0 or (raw("Offline_Uncorrectable") or 0) > 0
+            or (raw("Reallocated_Sector_Ct") or 0) >= 10 or (wear or 0) >= 90
+            or (field("media and data integrity errors") or 0) > 0
+            or (field("elements in grown defect list") or 0) >= 10):
+        health = "warn"
+    model = fields.get("device model") or fields.get("model number") or fields.get("product")
+    return {"name": name, "model": _clean(model, 100) if model else None, "health": health,
+            "temp": _between(field("temperature", "current drive temperature") if not attrs else
+                             raw("Temperature_Celsius", "Airflow_Temperature_Cel"), TEMP_MIN_C, TEMP_MAX_C),
+            "wear_pct": _between(wear, 0, 255),
+            "hours": _between(raw("Power_On_Hours", "Power_On_Hours_and_Msec") if attrs else
+                              field("power on hours", "accumulated power on time, hours"), 0, 1000000)}

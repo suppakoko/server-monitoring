@@ -22,12 +22,33 @@ BUNDLE = os.path.join(APP, "node-setup.sh")
 SELF = "/usr/local/bin/srvmonctl"
 KEY_RE = re.compile(r"^[a-z0-9-]+ [A-Za-z0-9+/=]+( [A-Za-z0-9@._-]+)?$")
 
-sys.path.insert(0, APP)
 sys.dont_write_bytecode = True
-try:
-    from srvmon import config, remote
-except ImportError:
-    sys.exit("ERROR: srvmon is not installed in %s" % APP)
+
+
+def find_program():
+    """Where to import from: the installed program or, after an update that was cut off, the copy of the
+    version before it. Then "srvmonctl update" can still repair everything.
+
+    Started from a source folder (sudo deploy/srvmonctl update .) it uses the code there: the way to update
+    from versions that had no "update" yet."""
+    source = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    problem = "not found"
+    for folder in ([source] if os.path.isfile(os.path.join(source, "install.sh")) else []) + \
+            [APP, APP + ".previous/app"]:
+        sys.path[:0] = [folder, os.path.join(folder, "deploy")]
+        try:
+            import srvmonctl_ops
+            return srvmonctl_ops
+        except Exception as e:          # the new version may be broken in any way
+            problem = "%s: %s" % (type(e).__name__, e)
+            del sys.path[:2]
+            for name in [n for n in sys.modules if n == "srvmonctl_ops" or n.partition(".")[0] == "srvmon"]:
+                del sys.modules[name]
+    sys.exit("ERROR: srvmon is not installed in %s (%s)" % (APP, problem))
+
+
+ops = find_program()
+from srvmon import config, remote  # noqa: E402
 
 
 class Failure(Exception):
@@ -35,6 +56,7 @@ class Failure(Exception):
 
 
 LANG = "en"
+ops.ctl = sys.modules[__name__]
 
 
 def T(en, ko):
@@ -50,7 +72,8 @@ def choose_language(wanted):
     if sys.stdout.encoding.lower() in ("ascii", "ansi_x3.4-1968", "us-ascii"):
         sys.stdout = io.TextIOWrapper(sys.stdout.detach(), "utf-8", "replace", line_buffering=True)
         sys.stderr = io.TextIOWrapper(sys.stderr.detach(), "utf-8", "replace", line_buffering=True)
-        sys.stdin = io.TextIOWrapper(sys.stdin.detach(), "utf-8", "replace")
+    if sys.stdin.isatty():          # a half-typed Korean letter must not end the program
+        sys.stdin = io.TextIOWrapper(sys.stdin.detach(), sys.stdout.encoding, "replace")
 
 
 def load(path=CONF):
@@ -66,13 +89,8 @@ def need_root():
                       % (SELF, " ".join(sys.argv[1:])))
 
 
-def as_service(cfg, argv, **kw):
-    """Run argv as the service user. The data folder belongs to that user, so root never writes there.
-
-    The child gets its own session and no terminal: with root's terminal at hand, anything running as
-    the service user could type commands into root's shell (TIOCSTI)."""
-    if "input" not in kw:
-        kw["stdin"] = subprocess.DEVNULL
+def drop_to_service(cfg):
+    """-> preexec_fn that gives up root for the service user."""
     try:
         pw = pwd.getpwnam(cfg.service_user)
     except KeyError:
@@ -85,7 +103,17 @@ def as_service(cfg, argv, **kw):
             os.setuid(pw.pw_uid)
         os.umask(0o077)
 
-    return subprocess.run(argv, preexec_fn=drop, start_new_session=True, cwd="/",
+    return drop
+
+
+def as_service(cfg, argv, **kw):
+    """Run argv as the service user. The data folder belongs to that user, so root never writes there.
+
+    The child gets its own session and no terminal: with root's terminal at hand, anything running as
+    the service user could type commands into root's shell (TIOCSTI)."""
+    if "input" not in kw:
+        kw["stdin"] = subprocess.DEVNULL
+    return subprocess.run(argv, preexec_fn=drop_to_service(cfg), start_new_session=True, cwd="/",
                           env={"PATH": "/usr/bin:/bin", "HOME": cfg.data_dir}, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, universal_newlines=True, **kw)
 
@@ -116,8 +144,8 @@ def read_conf():
         return f.read()
 
 
-def write_conf(text):
-    """Check the new text, then replace the file in one step, keeping owner and mode."""
+def write_conf(text, dry=False):
+    """Check the new text, then replace the file in one step, keeping owner and mode. dry: only check."""
     st = os.stat(CONF)
     fd, tmp = tempfile.mkstemp(prefix=".srvmon.conf.", dir=os.path.dirname(CONF))
     try:
@@ -128,14 +156,17 @@ def write_conf(text):
             f.flush()
             os.fsync(f.fileno())
         load(tmp)
+        if dry:
+            os.unlink(tmp)
+            return
         os.rename(tmp, CONF)
     except BaseException:
         os.unlink(tmp)
         raise
 
 
-def without_node(text, name):
-    """text without the section [node:NAME]; comments just above the next section stay."""
+def without_section(text, kind, name):
+    """text without the section [KIND:NAME]; comments just above the next section stay."""
     lines = text.splitlines(True)
     out, held, inside = [], [], False
     for line in lines:
@@ -144,7 +175,7 @@ def without_node(text, name):
             if inside:
                 out.extend(held)
             held = []
-            inside = header.group(1).startswith("node:") and header.group(1)[5:].strip() == name
+            inside = header.group(1).partition(":")[0] == kind and header.group(1).partition(":")[2].strip() == name
         if not inside:
             out.append(line)
         elif not line.strip() or line.lstrip()[0] in "#;":
@@ -304,7 +335,7 @@ def cmd_add_node(args):
 
     register(cfg, args, keys)
     if not args.no_restart:
-        restart()
+        reload_services()
     print(T("\nIf the node is not prepared yet, run these two commands here (your own account must have sudo there):",
             "\n그 서버를 아직 준비하지 않았다면 여기서 아래 두 줄을 실행하세요(그 서버에서 sudo를 쓸 수 있는 본인 계정 필요):"))
     print_manual(args.address, args.ssh_port)
@@ -785,8 +816,6 @@ def cmd_guided(args):
     args.account = None
     if not 1 <= args.ssh_port <= 65535:
         raise Failure(T("--ssh-port is out of range", "--ssh-port는 1~65535여야 합니다"))
-    # A half-typed Korean letter must not end the program.
-    sys.stdin = io.TextIOWrapper(sys.stdin.detach(), sys.stdin.encoding, "replace")
     if bool(args.bmc_address) != bool(args.bmc_user):
         raise Failure(T("--bmc-address and --bmc-user belong together", "--bmc-address와 --bmc-user는 함께 써야 합니다"))
     committed = False
@@ -832,7 +861,7 @@ def cmd_guided(args):
         finally:
             # Not earlier: the service would knock with a key that is not accepted yet, and servers
             # that count failed logins might shut this machine out in the middle of the preparation.
-            restart()
+            reload_services()
     except KeyboardInterrupt:
         if committed:
             print(T("\n\nStopped. The server is registered but not ready yet. To continue:  sudo %s add-node",
@@ -850,12 +879,12 @@ def cmd_remove_node(args):
         raise Failure(T("there is no sub node %s in %s", "%s: %s에 등록된 서버가 아닙니다. 이름은 srvmonctl list 로 확인하세요.")
                       % (args.name, CONF))
     with ConfLock():
-        write_conf(without_node(read_conf(), args.name))
+        write_conf(without_section(read_conf(), "node", args.name))
     if not any(n is not node and (n.address, n.ssh_port) == (node.address, node.ssh_port) for n in cfg.nodes):
         forget_host_key(cfg, node.address, node.ssh_port)
     print(T("Removed %s from %s.", "%s 서버를 목록(%s)에서 뺐습니다.") % (args.name, CONF))
     if not args.no_restart:
-        restart()
+        reload_services()
     write_bundle(cfg, BUNDLE)
     print(T("\nsrvmon's account is still on that machine. To remove it there too, run these two commands here:",
             "\n그 서버에는 srvmon 전용 계정이 아직 남아 있습니다. 그것까지 지우려면 여기서 아래 두 줄을 실행하세요:"))
@@ -887,14 +916,35 @@ def restart():
     if r.returncode:
         raise Failure(T("the services did not restart; see: journalctl -u srvmon -u srvmon-helper -n 50",
                         "srvmon을 다시 시작하지 못했습니다. 이유 보기: sudo journalctl -u srvmon -u srvmon-helper -n 50"))
+    problem = ops.health(load())
+    if problem:
+        raise Failure(T("restarted, but the service does not answer: %s\nSee: journalctl -u srvmon -u srvmon-helper -n 50",
+                        "다시 시작했지만 응답하지 않습니다: %s\n이유 보기: sudo journalctl -u srvmon -u srvmon-helper -n 50") % problem)
     print(T("Services restarted (open web sessions must log in again).",
             "srvmon을 다시 시작했습니다. 열려 있던 웹 화면은 다시 로그인해야 합니다."))
 
 
+def reload_services():
+    """The services read the conf again; everybody stays signed in. Falls back to a restart."""
+    sys.stdout.flush()
+    r = subprocess.run(["systemctl", "reload", "srvmon-helper.service", "srvmon.service"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if r.returncode:
+        restart()
+    else:
+        say("The new settings are in use.", "바뀐 설정을 적용했습니다.")
+
+
 def cmd_restart(args):
     need_root()
-    load()  # a broken conf must not take a running monitor down
+    ops.write_permissions(load())   # load: a broken conf must not take a running monitor down
     restart()
+
+
+def cmd_reload(args):
+    need_root()
+    load()
+    reload_services()
 
 
 def cmd_check(args):
@@ -950,11 +1000,14 @@ def main():
        .set_defaults(func=cmd_check)
     sub.add_parser("restart", parents=[language], help="restart the services after a change") \
        .set_defaults(func=cmd_restart)
+    sub.add_parser("reload", parents=[language], help="use changed settings without signing anybody out") \
+       .set_defaults(func=cmd_reload)
     sub.add_parser("pubkey", parents=[language], help="print the public key for the sub nodes") \
        .set_defaults(func=cmd_pubkey)
     a = sub.add_parser("bundle", parents=[language], help="write the script that prepares a sub node")
     a.add_argument("file", nargs="?", metavar="FILE", help="default: %s" % BUNDLE)
     a.set_defaults(func=cmd_bundle)
+    ops.add_commands(sub, language)
 
     args = p.parse_args()
     choose_language(getattr(args, "lang", None))

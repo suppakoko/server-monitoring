@@ -1,0 +1,33 @@
+# Cloudflare Tunnel in front of srvmon. Read docs/REMOTE_ACCESS.ko.md first: create the Access application
+# BEFORE the DNS name, otherwise the login page is open to everybody for a while.
+#
+# In /etc/srvmon/srvmon.conf this belongs to it:
+#   [auth]   totp = external
+#   [proxy]  trusted = 127.0.0.1
+#            client_ip_header = CF-Connecting-IP
+#            public_host = monitor.example.org
+
+tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: /root/.cloudflared/00000000-0000-0000-0000-000000000000.json
+
+ingress:
+  # Never for the outside.
+  - hostname: monitor.example.org
+    path: ^/metrics$
+    service: http_status:404
+
+  - hostname: monitor.example.org
+    service: https://127.0.0.1:8443
+    originRequest:
+      # Check srvmon's own certificate instead of switching the check off (noTLSVerify).
+      caPool: /etc/srvmon/tls/cert.pem
+      originServerName: localhost
+      # cloudflared itself refuses requests that did not pass your Access rules.
+      access:
+        required: true
+        teamName: your-team
+        audTag:
+          - application-audience-tag-from-the-access-page
+
+  # Required last rule: everything else.
+  - service: http_status:404

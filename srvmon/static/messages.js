@@ -7,9 +7,30 @@ const PHRASES = [
   [/^CPU use (\d+)%$/, 'CPU 사용률 $1%'], [/^Memory use (\d+)%$/, '메모리 사용률 $1%'],
   [/^Temperature (\d+) C$/, '온도 $1°C'], [/^GPU (\d+) temperature (\d+) C$/, 'GPU $1번 온도 $2°C'],
   [/^Disk (.+) (\d+)% full$/, '저장 공간 $1 사용률 $2%'],
+  [/^Disk (.+) will be full in about (\d+) days at the present rate/, '저장 공간 $1 이(가) 이대로면 약 $2일 뒤에 참'],
+  [/^Disk (\S+) reports that it is failing \(SMART\)/, '디스크 $1 고장 징후 (SMART)'], [/^Disk (\S+) shows signs of wear or errors \(SMART\)/, '디스크 $1 수명이나 오류 주의 (SMART)'],
+  // watched services
+  [/^Check failed: /, '응답하지 않음: '], [/Certificate has expired/, '보안 인증서 기한이 지남'], [/Certificate expires in (-?\d+) days/, '보안 인증서가 $1일 뒤에 끝남'],
+  [/No answer within ([\d.]+) seconds/, '$1초 안에 답이 없습니다'], [/The address is not valid/, '주소가 올바르지 않습니다'], [/The host name could not be resolved/, '이름으로 주소를 찾을 수 없습니다'],
+  [/The connection failed/, '연결하지 못했습니다'], [/A redirect to an internal address was refused/, '내부 주소로 넘기는 응답이라 따라가지 않았습니다'], [/The connection was refused/, '연결을 거부했습니다. 프로그램이 꺼져 있을 수 있습니다'],
+  [/The host cannot be reached/, '그 서버에 닿을 수 없습니다'], [/The encrypted connection \(TLS\) failed/, '암호화된 연결(TLS)을 맺지 못했습니다'], [/The certificate has expired/, '보안 인증서 기한이 지났습니다'],
+  [/The certificate is not valid for this address or not trusted/, '보안 인증서가 이 주소의 것이 아니거나 믿을 수 없는 것입니다'], [/The answer is not HTTP/, '웹(HTTP) 응답이 아닙니다'], [/The connection was cut/, '연결이 중간에 끊겼습니다'],
+  [/Unexpected HTTP status (\d+)/, '웹 서버가 정상이 아닌 답(코드 $1)을 보냈습니다'], [/Too many redirects/, '다른 주소로 너무 여러 번 넘깁니다'], [/ping does not work on the main node/, '메인 서버에서 ping을 쓸 수 없습니다'], [/Internal error while checking/, '확인하다가 프로그램 오류가 났습니다'],
   [/^RAID (\S+) is degraded$/, 'RAID $1: 디스크가 빠져 있거나 고장입니다'], [/^RAID (\S+) is rebuilding$/, 'RAID $1: 복구하는 중입니다'],
   [/^Process list cut: (\d+) of (\d+) shown$/, '프로세스가 너무 많아 $2개 중 $1개만 표시합니다'],
+  // delivery of notifications; before the general network phrases, which match parts of these
+  [/^(the webhook|Telegram) asks us to send less often/, '받는 쪽에서 너무 자주 보내지 말라고 합니다'], [/^(the webhook|Telegram) answered with a redirect; enter the final address/, '다른 주소로 넘어갑니다. 최종 주소를 적으세요'],
+  [/^(the webhook|Telegram) refused \(HTTP (\d+)\): the address or token is wrong or was withdrawn/, '받는 쪽이 거부했습니다(코드 $2). 주소나 토큰이 틀렸거나 취소됐습니다'], [/^(the webhook|Telegram) answered HTTP (\d+)/, '받는 쪽이 오류(코드 $2)로 답했습니다'],
+  [/^Telegram refused: .*/, '텔레그램이 거부했습니다. telegram_chat 값이 맞는지, 봇을 시작했거나 대화방에 넣었는지 확인하세요'], [/^Telegram did not confirm the message/, '텔레그램이 받았다고 확인해 주지 않았습니다'],
+  [/^the mail server refused (\d+) of (\d+) addresses in mail_to/, '메일 서버가 mail_to 주소 $2개 중 $1개를 거부했습니다'], [/^the mail server refused smtp_user or smtp_password/, '메일 서버가 smtp_user 나 smtp_password 를 거부했습니다'],
+  [/^the mail server does not offer what smtp_security or smtp_user needs/, '메일 서버가 smtp_security 나 smtp_user 설정을 지원하지 않습니다'], [/^the mail server refused every address in mail_to/, '메일 서버가 mail_to 주소를 모두 거부했습니다'],
+  [/^the mail server refused mail_from/, '메일 서버가 mail_from 주소를 거부했습니다'], [/^the mail server answered with error (\d+)/, '메일 서버가 오류 $1번으로 답했습니다'],
+  [/^the server closed the connection or gave an answer that makes no sense/, '상대 서버가 연결을 끊었거나 알 수 없는 답을 보냈습니다'], [/^the certificate of the server cannot be trusted \(.*\)/, '상대 서버의 보안 인증서를 믿을 수 없습니다(이름이 다르거나, 기한이 지났거나, 발급처를 모름)'],
+  [/^no encrypted connection possible \(wrong port or smtp_security\?\)/, '암호화된 연결을 맺을 수 없습니다. 포트 번호나 smtp_security 를 확인하세요'], [/^the server refused the connection \(wrong port\?\)/, '상대 서버가 연결을 거부했습니다. 포트 번호를 확인하세요'],
+  [/^the connection failed \(network problem\)/, '연결하지 못했습니다(네트워크 문제)'], [/^internal error \((\w+)\)$/, '프로그램 오류가 났습니다 ($1)'],
   // why a node cannot be reached
+  [/The node sent data that could not be used/, '서버가 쓸 수 없는 자료를 보냈습니다'], [/The node's data could not be processed/, '서버가 보낸 자료를 처리하지 못했습니다'],
+  [/The node answered, but its data was not usable: /, '서버가 답했지만 자료를 쓸 수 없습니다: '],
   [/The node answered, but its data was incomplete/i, '서버가 답했지만 자료가 중간에 끊겼습니다'],
   [/SSH host key is unknown or has changed; register the node again/, 'SSH 서버 키가 등록되지 않았거나 바뀌었습니다. 서버를 다시 등록하세요'],
   [/SSH host key has changed; check the node, then register it again/, 'SSH 서버 키가 바뀌었습니다. 서버를 확인한 뒤 다시 등록하세요'],
@@ -56,6 +77,8 @@ const PHRASES = [
   [/the BMC did not answer in time/, '원격 전원 장치가 제때 응답하지 않았습니다'], [/the BMC refused or did not answer: /, '원격 전원 장치가 거부했거나 응답하지 않았습니다: '],
   [/ipmitool is not installed on the main node/, '메인 서버에 ipmitool(원격 전원 제어 프로그램)이 설치되지 않았습니다'], [/the ssh client is not installed on the main node/, '메인 서버에 ssh 프로그램이 설치되지 않았습니다'],
   [/power control of the main node is disabled \(allow_main_power = no\)/, '설정에서 메인 서버 전원 제어가 꺼져 있습니다 (allow_main_power = no)'],
+  [/SSH failed: /, 'SSH 연결 실패: '], [/unexpected BMC answer: /, '원격 전원 장치가 알 수 없는 답을 보냈습니다: '], [/srvmon-helper gave no reason/, '권한 담당 서비스(srvmon-helper)가 이유를 알려 주지 않았습니다'], [/no details given/, '자세한 이유 없음'],
+  [/too much output/, '보낸 자료가 너무 많아 중간에 멈췄습니다'], [/timed out after ([\d.]+) s\b/, '$1초 안에 끝나지 않았습니다'], [/no writable temporary folder: /, '임시 파일을 쓸 폴더가 없습니다: '], [/cannot run (\S+): /, '$1 프로그램을 실행할 수 없습니다: '], [/^internal error: /, '프로그램 오류: '],
   // processes
   [/SIG(TERM|KILL) sent to process (\d+)/, '프로세스 $2번에 종료 신호(SIG$1)를 보냈습니다'], [/process (\d+) no longer exists/, '프로세스 $1번은 이미 끝났습니다'],
   [/PID (\d+) now belongs to another process; nothing was killed/, '번호 $1번은 이제 다른 프로그램이 쓰고 있어 아무것도 끝내지 않았습니다'], [/this process is protected/, '보호된 프로세스라 끝낼 수 없습니다'],
@@ -63,6 +86,7 @@ const PHRASES = [
 ];
 function srv(text) {
   let s = known(text) ? String(text) : '';
+  if (lang === 'ko' && / \(no longer reported\)$/.test(s)) return srv(s.slice(0, -21)) + ' (더 이상 확인되지 않음)';
   if (lang === 'ko') for (const [re, ko] of PHRASES) s = s.replace(re, ko);
   return s;
 }

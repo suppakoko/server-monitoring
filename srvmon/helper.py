@@ -1,11 +1,14 @@
 """Privileged helper (root). The only part of srvmon that runs as root.
 
-It answers four fixed requests on a Unix socket, one JSON line per connection:
-  {"op":"auth","user":U,"password":P}            -> {"ok",bool,"user","uid","groups"}
+It answers five fixed requests on a Unix socket, one JSON line per connection:
+  {"op":"auth","user":U,"password":P,"known":bool,"otp":C,"external":bool,"require_otp":bool}
+                                                 -> {"ok",bool,"user","uid","groups"}
   {"op":"action","action":"shutdown"|"reboot"}   -> {"ok",bool,"message"}
   {"op":"kill","pid":N,"start":TICKS,"signal":S} -> {"ok",bool,"message"}
+  {"op":"password_day","user":U}                 -> {"ok",true,"day":days since 1970 of the last change|null}
   {"op":"ping"}                                  -> {"ok",true}
-A refusal carries "error": denied | busy | throttled | bad_request | forbidden | unavailable.
+A refusal carries "error": denied | otp_required | otp_not_set_up | busy | throttled | bad_request |
+forbidden | unavailable.
 
 The web process is treated as possibly compromised: every value is checked again here, nothing
 from a request ever becomes part of a command line, and policy comes from this process's own read
@@ -36,9 +39,13 @@ MAX_PASSWORD = 1024
 READ_TIMEOUT = 5.0
 PAM_TIMEOUT = 25.0
 DENY_SECONDS = 2.6      # pam_unix itself waits 1.5 to 2.5 s after a wrong password
-MAX_CONNECTIONS = 64     # more than both lanes with their queues, so kill, power and ping always fit
-LANES = {"stranger": (8, 16), "known": (4, 8)}      # passwords judged at once, requests waiting
+MAX_CONNECTIONS = 64     # more than all lanes with their queues, so kill, power and ping always fit
+# (through the reverse proxy, known) -> passwords judged at once, requests waiting
+LANES = {(False, False): (6, 14), (False, True): (3, 8), (True, False): (4, 10), (True, True): (3, 6)}
 LANE_WAIT = 10.0
+OTP_FREE = 5            # wrong codes in a row before pauses begin: 1, 2, 4 ... minutes, per account and lane
+OTP_PAUSE = {False: 3600, True: 86400}      # longest pause inside, outside (then about one guess a day)
+OTP_ALARM = 3           # so many wrong codes in a row: whoever enters them knows the password
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 SIGNALS = {"TERM": signal.SIGTERM, "KILL": signal.SIGKILL}
 _USER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}\Z")     # same as config.USER_RE, strict end
@@ -170,6 +177,23 @@ def _pam_child():
     return 0
 
 
+SHADOW = "/etc/shadow"
+
+
+def password_day(user):
+    """Day of the last password change as in /etc/shadow, or None (unknown, or an account from LDAP).
+    Read directly: Python 3.13 has no spwd module any more."""
+    try:
+        with open(SHADOW, "rb") as f:
+            for line in f:
+                fields = line.rstrip(b"\n").split(b":")
+                if fields[0] == user.encode("utf-8") and len(fields) > 2 and fields[2].isdigit():
+                    return int(fields[2])
+    except (OSError, UnicodeError):
+        pass
+    return None
+
+
 class AuthUnavailable(Exception):
     """PAM could not give an answer (timeout, crash). Not the same as a wrong password."""
 
@@ -226,6 +250,38 @@ class Budget(object):
             if key in self._keys:
                 tokens, last = self._keys[key]
                 self._keys[key] = (min(self.capacity, tokens + 1), last)
+
+
+class Pauses(object):
+    """Growing pauses after wrong one-time codes. Only who knows the password gets here at all."""
+
+    def __init__(self, clock=time.monotonic, max_keys=4096):
+        self.clock, self.max_keys = clock, max_keys
+        self._keys = OrderedDict()      # key -> [wrong codes in a row, monotonic time of the next try]
+        self._lock = threading.Lock()
+
+    def begin(self, key, longest):
+        """Seconds to wait, or 0. The try counts as wrong until good() is called."""
+        now = self.clock()
+        with self._lock:
+            wrong, until = self._keys.pop(key, (0, 0.0))
+            if until > now:
+                self._keys[key] = [wrong, until]
+                return int(until - now) + 1
+            wrong += 1
+            pause = min(longest, 60 * 2 ** min(20, wrong - OTP_FREE)) if wrong >= OTP_FREE else 0
+            self._keys[key] = [wrong, now + pause]
+            while len(self._keys) > self.max_keys:
+                self._keys.popitem(last=False)
+            return 0
+
+    def good(self, key):
+        with self._lock:
+            self._keys.pop(key, None)
+
+    def wrong(self, key):
+        with self._lock:
+            return self._keys.get(key, (0, 0))[0]
 
 
 class Lane(object):
@@ -330,8 +386,11 @@ class Helper(object):
         # Guessing is limited twice, also against a compromised web process: per account and lane by
         # a budget, and over all accounts by time: a refused password keeps its slot for
         # deny_seconds, a correct one frees it at once. There is deliberately no shared budget over
-        # all accounts: strangers would keep it empty and so lock everybody out.
+        # all accounts: strangers would keep it empty and so lock everybody out. Outside and inside
+        # share nothing, so that nobody out there can keep people in here from signing in.
         self.user_budget = Budget(cfg.max_failures * 20, cfg.lockout_minutes * 60)
+        self.otp_pauses = Pauses()
+        self.otp_lock = threading.Lock()
         self.lanes = {name: Lane(*size) for name, size in LANES.items()}
         self.connections = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self.deny_seconds = DENY_SECONDS
@@ -348,13 +407,18 @@ class Helper(object):
             return self.op_action(req)
         if op == "kill":
             return self.op_kill(req)
+        if op == "password_day":
+            user = req.get("user")
+            if not isinstance(user, str) or not _USER_RE.match(user):
+                return {"ok": False, "error": "bad_request", "message": "invalid user"}
+            return {"ok": True, "day": password_day(user)}
         if op == "ping":
             return {"ok": True}
         return {"ok": False, "error": "bad_request", "message": "unknown request"}
 
     def op_auth(self, req):
-        # "known" is only the web process's word. A lie gains the second lane, not more than that.
-        name = "known" if req.get("known") is True else "stranger"
+        # Both are only the web process's word. A lie gains the other lanes, not more than that.
+        name = (req.get("external") is True, req.get("known") is True)
         lane = self.lanes[name]
         if not lane.enter(LANE_WAIT):
             return {"ok": False, "error": "busy", "message": "too many sign-ins at the same time"}
@@ -383,7 +447,8 @@ class Helper(object):
         if user == "root" and not self.cfg.allow_root:
             return denied
         if not self.user_budget.take((lane, user)):
-            log("sign-in limit for one account reached (%s)" % lane)
+            log("sign-in limit for one account reached (%s, %s)" % (
+                "outside" if lane[0] else "inside", "known address" if lane[1] else "new address"))
             return {"ok": False, "error": "throttled", "message": "too many failed sign-ins for this account"}
         try:
             res = self.authenticator(self.cfg.pam_service, user, password)
@@ -402,8 +467,45 @@ class Helper(object):
             # An unknown name may be a password typed in the wrong box: do not write it down.
             log("refused %s: %s" % (user if res.get("known", True) else "(unknown account)", why))
             return denied
+        name = res.get("user", user)
+        # The web process can ask for a code in more cases than this conf does, never in fewer.
+        if self.cfg.totp == "always" or req.get("require_otp") is True \
+                or (self.cfg.totp == "external" and req.get("external") is True):
+            refusal = self.check_otp(lane, name, req.get("otp"))
+            if refusal:
+                return refusal
         self.user_budget.give_back((lane, user))
-        return {"ok": True, "user": res.get("user", user), "uid": res["uid"], "groups": res["groups"]}
+        return {"ok": True, "user": name, "uid": res["uid"], "groups": res["groups"]}
+
+    def check_otp(self, lane, user, code):
+        """None if the code is right, else the reply. The password was right."""
+        key = (lane, user)
+        from srvmon import totp
+        unavailable = {"ok": False, "error": "unavailable", "message": "the one-time codes cannot be checked now"}
+        try:
+            secret = totp.load_secret(self.cfg.totp_dir, user)
+            if secret is None:
+                log("refused %s: right password, but no one-time code is set up (srvmonctl totp)" % user)
+                return {"ok": False, "error": "otp_not_set_up", "message": "no one-time code is set up"}
+            if code is None or code == "":
+                return {"ok": False, "error": "otp_required", "message": "a one-time code is needed"}
+            wait = self.otp_pauses.begin(key, OTP_PAUSE[lane[0]])
+            if wait:
+                return {"ok": False, "error": "throttled", "message": "too many wrong codes for this account",
+                        "wait": wait, "user": user, "password_day": password_day(user)}
+            with self.otp_lock:
+                good = totp.check_and_use(secret, code, self.cfg.helper_state, user)
+        except totp.TotpError as e:
+            log("one-time codes: %s" % e)
+            return unavailable
+        if not good:
+            alarm = self.otp_pauses.wrong(key) >= OTP_ALARM
+            log("refused %s: right password, wrong or used one-time code%s"
+                % (user, ". AGAIN: somebody may know this password" if alarm else ""))
+            return {"ok": False, "error": "denied", "groups": [], "uid": None, "wrong_code": True, "alarm": alarm,
+                    "user": user, "password_day": password_day(user) if alarm else None}
+        self.otp_pauses.good(key)
+        return None
 
     def op_action(self, req):
         action = req.get("action")
@@ -535,6 +637,12 @@ class Helper(object):
     def stop(self):
         self._stop.set()
 
+    def reload(self, cfg):
+        """Policy only; a new socket path or service user needs a restart."""
+        self.user_budget = Budget(cfg.max_failures * 20, cfg.lockout_minutes * 60)
+        cfg.helper_socket, cfg.service_user = self.cfg.helper_socket, self.cfg.service_user
+        self.cfg = cfg
+
 
 def main(cfg):
     helper = Helper(cfg)
@@ -542,6 +650,15 @@ def main(cfg):
         log("warning: not running as root; PAM and power actions will mostly fail")
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: helper.stop())
+
+    def reload(*_):
+        from srvmon import config
+        try:
+            helper.reload(config.load(cfg.path))
+            log("configuration read again")
+        except config.ConfigError as e:
+            log("the new configuration is not used: %s" % e)
+    signal.signal(signal.SIGHUP, reload)
     helper.bind()
     log("listening on %s" % cfg.helper_socket)
     helper.serve()

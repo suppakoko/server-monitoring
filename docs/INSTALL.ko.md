@@ -8,7 +8,7 @@
 |---|---|---|
 | 운영체제 | systemd를 쓰는 Linux | Linux |
 | 프로그램 | python3 (3.6 이상), openssl, SSH 클라이언트 | SSH 서버, awk, sudo(보기만 할 때는 불필요) |
-| 선택 | ipmitool(IPMI 전원), nvidia-smi(GPU) | nvidia-smi(GPU) |
+| 선택 | ipmitool(IPMI 전원), nvidia-smi(GPU), smartmontools(디스크 건강) | nvidia-smi(GPU), smartmontools(디스크 건강) |
 | 네트워크 | 사용자 → 메인노드 8443 | 메인노드 → 하부 노드 22(SSH) |
 
 메인노드가 인터넷에 연결되어 있지 않아도 됩니다. 소스 폴더를 USB 등으로 복사해 `sudo ./install.sh`를 실행하면 됩니다.
@@ -23,8 +23,9 @@
 | `/etc/srvmon/srvmon.conf` | 설정 | 그대로 |
 | `/etc/srvmon/tls/` | HTTPS 인증서와 열쇠 | 그대로 |
 | `/var/lib/srvmon` | 기록, SSH 열쇠, 조작 기록 | 그대로 |
+| `/etc/srvmon/totp`, `/var/lib/srvmon-helper` | 휴대폰 인증 코드의 비밀 값(root만 읽음) | 그대로 |
 | `/etc/pam.d/srvmon` | 로그인 규칙 | 그대로 |
-| `/etc/systemd/system/srvmon.service`, `srvmon-helper.service` | 자동 실행 등록 | 새것으로 바뀜 |
+| `/etc/systemd/system/srvmon.service`, `srvmon-helper.service`, `srvmon-smart.service`, `srvmon-smart.timer` | 자동 실행 등록(마지막 둘은 6시간마다 디스크 건강 읽기) | 새것으로 바뀜 |
 | `/usr/local/bin/srvmonctl` | 관리 명령 | 새것으로 바뀜 |
 | 계정 `srvmon` | 로그인할 수 없는 서비스 전용 계정 | 그대로 |
 
@@ -45,6 +46,8 @@ sudo /usr/local/bin/srvmonctl check
 sudo /usr/local/bin/srvmonctl restart
 ```
 
+`restart` 대신 `reload`를 쓰면 로그인한 사람들이 그대로 남습니다. `srvmonctl reload`는 웹 프로그램과 비밀번호 확인 프로그램 둘 다 새 설정을 읽게 합니다. 직접 하려면 `sudo systemctl reload srvmon srvmon-helper`처럼 **둘 다** 적으세요(`[auth]`, `[power]`를 바꿨을 때 필요). `[server]`의 주소·포트·폴더를 바꿨다면 `restart`가 필요합니다.
+
 설명은 줄을 따로 만들어 `#`으로 시작해야 합니다. 값 뒤에 이어 쓰면 값의 일부가 됩니다.
 
 | 항목 | 기본값 | 뜻 |
@@ -60,15 +63,17 @@ sudo /usr/local/bin/srvmonctl restart
 | `[monitor] warn_disk`, `crit_disk` | 85, 95 | 디스크가 몇 % 차면 주의/위험으로 표시할지 |
 | `[power] allow_main_power` | no | 메인노드 종료·재시작 허용 |
 
+알림은 `[notify]`, 웹·포트·장비 점검은 `[check:이름]`(명령 `add-check`로 추가하는 것이 쉬움), 외부 접속은 [`[proxy]`](REMOTE_ACCESS.ko.md), Prometheus는 `[metrics]`에 적습니다. 서버 하나만 경고 기준을 다르게 하려면 그 서버의 `[node:이름]` 아래에 `warn_disk = 95`처럼 같은 이름으로 적습니다.
+
 전체 항목은 `/opt/srvmon/deploy/srvmon.conf.example`에 있습니다.
 
 ### 443 포트로 바꾸기
 
-주소 뒤의 `:8443`을 없애려면 443을 씁니다. 1024보다 작은 포트는 특별한 권한이 필요해서 **설정을 고친 뒤 `install.sh`를 다시 실행**해야 합니다. 그러면 그 권한 하나만 추가합니다. systemd 229 이상이 필요해 CentOS 7에서는 쓸 수 없습니다.
+주소 뒤의 `:8443`을 없애려면 443을 씁니다. 1024보다 작은 포트는 특별한 권한이 필요한데, 설정을 고친 뒤 `srvmonctl restart`를 실행하면 그 권한 하나만 추가합니다. systemd 229 이상이 필요해 CentOS 7에서는 쓸 수 없습니다.
 
 ```sh
 sudo sed -i 's/^port = .*/port = 443/' /etc/srvmon/srvmon.conf
-sudo ./install.sh
+sudo /usr/local/bin/srvmonctl restart
 ```
 
 ### 인증서 바꾸기
@@ -106,6 +111,8 @@ sudo /usr/local/bin/srvmonctl add-node 이름 주소 [옵션]
 | `--yes` | 지문 확인을 건너뜀. 남이 끼어들 수 없는 망에서만 사용 |
 | `--no-restart` | 바로 다시 시작하지 않음. 여러 대를 잇달아 추가할 때 편함 |
 | `--lang ko` / `--lang en` | 메시지 언어. 없으면 컴퓨터의 언어 설정을 따름 |
+
+메인노드는 SSH 설정 파일(`/etc/ssh/ssh_config`, `~/.ssh/config`)을 읽지 않습니다. 거기에 적은 경유 서버(ProxyJump)나 별명은 쓸 수 없으니, 메인노드에서 바로 닿는 주소를 적으세요.
 
 지문 확인은 메인노드가 엉뚱한 컴퓨터를 하부 노드로 믿는 일을 막습니다. 하부 노드에서 `node-setup.sh`를 실행하면 마지막에 같은 값이 나오므로, 그것을 먼저 실행하고 비교해도 됩니다. 다음 명령은 언제든 최신 `node-setup.sh`를 만듭니다.
 

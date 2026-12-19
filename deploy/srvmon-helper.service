@@ -16,6 +16,7 @@ RuntimeDirectoryMode=0750
 WorkingDirectory=/opt/srvmon
 Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONUTF8=1 PYTHONIOENCODING=utf-8
 ExecStart=/usr/bin/python3 -s -m srvmon helper --config /etc/srvmon/srvmon.conf
+ExecReload=/bin/kill -HUP $MAINPID
 # "always": a clean exit (for example a stray SIGTERM) must not leave it down unnoticed.
 Restart=always
 RestartSec=5

@@ -1,14 +1,19 @@
 import calendar
+import contextlib
 import json
 import os
+import random
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from srvmon import history  # noqa: E402
 from srvmon.history import History, span  # noqa: E402
 
 T0 = 1700000000 // 3600 * 3600
@@ -70,7 +75,16 @@ class HistoryTest(unittest.TestCase):
                          (25.0, 6000.0, 600.0, 100.0, 6))
         self.assertEqual((n2["node"], n2["up_pct"]), ("n02", 50.0))
         self.assertEqual(self.h.users("1h", now=T0 + 60),
-                         [{"user": "amy", "core_hours": 0.9}, {"user": "bob", "core_hours": 0.06}])
+                         [{"user": "amy", "core_hours": 0.9, "gpu_hours": None},
+                          {"user": "bob", "core_hours": 0.06, "gpu_hours": None}])
+
+    def test_gpu_hours(self):
+        self.h.add(T0, "n01", dict(metrics(users={"amy": 36.0}), user_gpu={"amy": 1800.0, "eve": 3600.0}))
+        self.h.add(T0 + 10, "n02", dict(metrics(), user_gpu={"amy": 1800.0, "bad": float("inf")}))
+        self.h.close()
+        self.assertEqual(self.h.users("1h", now=T0 + 60),
+                         [{"user": "amy", "core_hours": 0.01, "gpu_hours": 1.0},
+                          {"user": "eve", "core_hours": 0.0, "gpu_hours": 1.0}])
 
     def count(self, table="samples", where="1"):
         return self.h._query("SELECT COUNT(*) FROM %s WHERE %s" % (table, where), ())[0][0]
@@ -92,7 +106,7 @@ class HistoryTest(unittest.TestCase):
         with self.h._db as db:
             db.executemany("INSERT INTO samples VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                            [("old", T0 - i * 3600, 6, 6, 1, 1, 1, 1, 1, 1, 1, 1) for i in range(days * 24)])
-            db.execute("INSERT INTO user_cpu VALUES(?,?,?,?)", (T0 - days * 86400, "old", "amy", 1.0))
+            self.h._add_usage([(T0 - days * 86400, "old", "amy", 1000, None)])
 
     def test_old_rows_are_pruned_a_day_at_a_time(self):
         self.reopen()
@@ -103,7 +117,7 @@ class HistoryTest(unittest.TestCase):
         self.assertTrue(0 < before - self.count(where=cutoff) <= 2 * 25)
         self.run_hours(t, 12)
         self.assertEqual(self.count(where=cutoff), 0)
-        self.assertEqual(self.count("user_cpu"), 0)
+        self.assertEqual(self.count("usage"), 0)
         self.assertGreater(self.count(where="node = 'old'"), 89 * 24)
 
     def test_clock_jump_forward_deletes_nothing(self):
@@ -156,13 +170,14 @@ class HistoryTest(unittest.TestCase):
         self.h.close()
         points, report, users = self.check_json()
         self.assertEqual((points[0]["cpu"], points[0]["gpu"], report[0]["tx_bytes"]), (20.0, 50.0, 100.0))
-        self.assertEqual(users, [{"user": "eve", "core_hours": 0.01}])
+        self.assertEqual(users, [{"user": "eve", "core_hours": 0.01, "gpu_hours": None}])
 
     def test_poisoned_database_recovers(self):
         inf = float("inf")
         with self.h._db as db:
             db.execute("INSERT INTO samples VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                        ("n01", T0, 6, 6, inf, inf, -inf, inf, inf, inf, inf, -inf))
+            db.execute("CREATE TABLE user_cpu(t INTEGER, node TEXT, user TEXT, core_seconds REAL)")
             db.execute("INSERT INTO user_cpu VALUES(?,?,?,?)", (T0, "n01", "amy", inf))
         self.h.add(T0 + 60, "n01", metrics(cpu=20.0, users={"amy": 360.0}))
         self.h.add(T0, "n01", metrics(cpu=40.0))    # joins minute T0 + 60
@@ -170,13 +185,13 @@ class HistoryTest(unittest.TestCase):
         points, report, users = self.check_json()
         self.assertEqual([p["cpu"] for p in points], [None, 30.0])
         self.assertEqual((report[0]["cpu_max"], report[0]["rx_bytes"]), (30.0, 2000.0))
-        self.assertEqual(users, [{"user": "amy", "core_hours": 0.1}])
+        self.assertEqual(users, [{"user": "amy", "core_hours": 0.1, "gpu_hours": None}])
 
     def test_number_of_users_is_bounded(self):
         self.h.add(T0, "n01", metrics(users={"u%05d" % i: 1.0 for i in range(5000)}))
         self.h.close()
-        self.assertLessEqual(self.count("user_cpu"), 301)
-        self.assertEqual(self.h._query("SELECT SUM(core_seconds) FROM user_cpu", ())[0][0], 5000.0)
+        self.assertLessEqual(self.count("usage"), 301)
+        self.assertEqual(self.h._query("SELECT SUM(cpu) FROM usage", ())[0][0], 5000000)
 
     def test_restart_within_a_minute(self):
         self.h.add(T0, "n01", metrics(users={"amy": 5.0}))
@@ -184,7 +199,7 @@ class HistoryTest(unittest.TestCase):
         self.h = History(self.path, 90)
         self.h.add(T0 + 30, "n01", metrics(users={"amy": 7.0}))
         self.h.close()
-        self.assertEqual(self.h._query("SELECT core_seconds FROM user_cpu", ()), [(12.0,)])
+        self.assertEqual(self.h._query("SELECT cpu FROM usage", ()), [(12000,)])
 
     def test_first_and_month_edges(self):
         self.assertIsNone(self.h.first())
@@ -283,6 +298,223 @@ class SpanTest(unittest.TestCase):
         self.check("this_month", now, self.utc(2026, 11, 1, 3), now)
         self.zone("AAA5BBB,M3.1.0/0,M11.1.0/1")         # 00:00 comes twice on 1 November: the first counts
         self.check("this_month", now, self.utc(2026, 11, 1, 4), now)
+
+
+OLD_SCHEMA = """CREATE TABLE user_cpu(t INTEGER NOT NULL, node TEXT NOT NULL, user TEXT NOT NULL,
+  core_seconds REAL NOT NULL, PRIMARY KEY(t, node, user));
+CREATE TABLE user_gpu(t INTEGER NOT NULL, node TEXT NOT NULL, user TEXT NOT NULL,
+  gpu_seconds REAL NOT NULL, PRIMARY KEY(t, node, user));"""
+
+
+class UsageTest(unittest.TestCase):
+    """Storage of processor and GPU time per user."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.path = os.path.join(self.dir, "history.db")
+        self.now = int(time.time()) // 3600 * 3600
+
+    def open(self, **kw):
+        h = History(self.path, 90, **kw)
+        self.addCleanup(h.close)
+        return h
+
+    def old_data(self, hours=200):
+        """A database as 1.1 left it: 4 users on 3 nodes, a row every 10 minutes, ending now."""
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
+            db.executescript(OLD_SCHEMA)
+            rows = [(self.now - i * 600, "n0%d" % n, "u%d" % u, 36.0 * (u + 1))
+                    for i in range(1, hours * 6 + 1) for n in range(3) for u in range(4)]
+            db.executemany("INSERT INTO user_cpu VALUES(?,?,?,?)", rows)
+            db.execute("INSERT INTO user_gpu VALUES(?,?,?,?)", (self.now - 600, "n00", "u0", 7200.0))
+        return {"u%d" % u: round(hours * 6 * 3 * 36.0 * (u + 1) / 3600, 2) for u in range(4)}
+
+    def hours(self, h, span="30d"):
+        return {r["user"]: r["core_hours"] for r in h.users(span, now=self.now)}
+
+    def test_old_tables_are_moved_and_reports_never_change(self):
+        want = self.old_data()
+        with mock.patch.object(history, "CHUNK", 100):
+            h = self.open()
+            seen = 0
+            while h._mover.is_alive():
+                self.assertEqual(self.hours(h), want)
+                seen += 1
+                h.add(self.now + seen, "n09", metrics())        # writing goes on meanwhile
+            self.assertGreater(seen, 2)
+        self.assertEqual(self.hours(h), want)
+        self.assertEqual(h.users("30d", now=self.now)[-1], {"user": "u0", "core_hours": 36.0, "gpu_hours": 2.0})
+        self.assertEqual(h._legacy(h._db), [])
+        self.assertEqual(self.hours(h, "24h"), {u: round(v * 24 / 200, 2) for u, v in want.items()})
+
+    def test_interrupted_move_loses_and_doubles_nothing(self):
+        want = self.old_data()
+        steps = []
+        real = History._move_chunk
+
+        def failing(h, table, column):
+            steps.append(1)
+            if len(steps) % 3 == 0:                             # dies in the middle of a chunk
+                db = h._db
+
+                class Dying(object):
+                    def __getattr__(self, name):
+                        return getattr(db, name)
+
+                    def executemany(self, *args):
+                        raise sqlite3.OperationalError("disk is full")
+                h._db = Dying()
+                try:
+                    return real(h, table, column)
+                finally:
+                    h._db = db
+            return real(h, table, column)
+        with mock.patch.object(history, "CHUNK", 2000), mock.patch.object(History, "_move_chunk", failing), \
+                mock.patch.object(history, "_log"):
+            for _ in range(20):
+                h = self.open()
+                if h._mover is None:
+                    break
+                h._mover.join(20)
+                self.assertEqual(self.hours(h), want)
+                h.close()
+            else:
+                self.fail("never finished")
+        self.assertGreater(len(steps), 6)
+        self.assertEqual(self.hours(self.open()), want)
+
+    def test_close_stops_the_move_quickly(self):
+        want = self.old_data()
+        with mock.patch.object(history, "CHUNK", 10):
+            h = self.open()
+            start = time.monotonic()
+            h.close()
+        self.assertLess(time.monotonic() - start, 1)
+        h = self.open()
+        h._mover.join(30)
+        self.assertEqual(self.hours(h), want)
+
+    def test_hourly_roll_up(self):
+        mono = [0.0]
+        h = self.open(monotonic=lambda: mono[0])
+        start = self.now - 4 * 86400
+        for i in range(4 * 24 * 60 // 5):                       # one sample every 5 minutes for 4 days
+            mono[0] = i * 300.0
+            h.add(start + i * 300, "n01", dict(metrics(users={"amy": 30.0, "bob": 0.5}), user_gpu={"bob": 1.0}))
+        before = h.users("7d", now=self.now)
+        self.assertEqual([(r["user"], r["core_hours"], r["gpu_hours"]) for r in before], [("amy", 9.59, 0.0), ("bob", 0.16, 0.32)])
+        old = h._query("SELECT COUNT(*) FROM usage WHERE k < ?", (history._key(self.now - 3 * 86400 - 7200),))[0][0]
+        recent = h._query("SELECT COUNT(*) FROM usage WHERE k >= ?", (history._key(self.now - 3 * 86400),))[0][0]
+        self.assertEqual((old, recent), (22 * 2, (3 * 288 - 1) * 2))
+        h._roll_up(self.now)
+        h._db.execute("DELETE FROM progress")
+        h._roll_up(self.now)                                    # again from the start
+        self.assertEqual(h.users("7d", now=self.now), before)
+
+    def test_size(self):
+        h = self.open()
+        with h._lock, h._db:
+            for i in range(600):
+                h._add_usage([(self.now + i * 60, "node-%02d.cluster.example" % n, "student%03d" % u, 12345 + i, None)
+                              for n in range(10) for u in range(10)])
+        h.close()
+        self.assertLess(os.path.getsize(self.path) / 60000.0, 25)
+
+    def test_flood_of_user_names_is_bounded(self):
+        h = self.open()
+        for i in range(30):
+            h.add(self.now + i * 60, "bad", metrics(users={"x%d_%d" % (i, j): 1.0 for j in range(250)}))
+            h.add(self.now + i * 60, "n01", metrics(users={"amy": 1.0}))
+        h.close()
+        self.assertLessEqual(h._query("SELECT COUNT(*) FROM names", ())[0][0], history.MAX_NEW_NAMES + 4)
+        self.now += 3600
+        self.assertIn("amy", self.hours(h, "24h"))
+        self.assertEqual(h._query("SELECT SUM(cpu) FROM usage", ())[0][0], 7530000)
+
+    def test_failed_write_does_not_mix_up_names(self):
+        h = self.open()
+        with h._lock:
+            real = h._limit_names
+            with mock.patch.object(h, "_limit_names", side_effect=[None, sqlite3.OperationalError("full")]):
+                with self.assertRaises(sqlite3.Error):
+                    a, b = history._Minute(), history._Minute()
+                    a.add(metrics(users={"amy": 3600.0}))
+                    h._write(self.now - 600, {"n01": a, "n02": b})
+            self.assertTrue(real)
+        h.add(self.now - 300, "n01", metrics(users={"bob": 3600.0}))
+        h.add(self.now - 240, "n01", metrics(users={"amy": 7200.0}))
+        h.close()
+        self.assertEqual(self.hours(h), {"bob": 1.0, "amy": 2.0})
+
+
+GB = 10 ** 9
+DAY = 24                    # hourly rows
+
+
+class ForecastTest(unittest.TestCase):
+    """A 1000 GB file system; `use` gives GB in use by hour."""
+
+    def days(self, use, hours=14 * DAY, size=lambda h: 1000):
+        rows = [(T0 + h * 3600, int(use(h) * GB), int((size(h) - use(h)) * GB)) for h in range(hours)]
+        return history.full_in_days(rows, T0 + hours * 3600)
+
+    def test_steady_rise(self):
+        self.assertAlmostEqual(self.days(lambda h: 500 + 10 * h / 24.0), 36.0, delta=1)
+        self.assertAlmostEqual(self.days(lambda h: 900 + 10 * h / 24.0, hours=3 * DAY + 1), 7.0, delta=0.5)
+
+    def test_noise_and_daily_rhythm(self):
+        rnd = random.Random(1)
+        noisy = [500 + 10 * h / 24.0 + rnd.gauss(0, 4) for h in range(14 * DAY)]
+        self.assertAlmostEqual(self.days(noisy.__getitem__), 36, delta=6)
+        self.assertAlmostEqual(self.days(lambda h: 500 + 10 * (h // 24)), 37, delta=4)     # nightly backup
+        self.assertAlmostEqual(self.days(lambda h: 500 + 10 * h / 24.0 + (20 if h % 24 == 3 else 0)), 36, delta=2)
+
+    def test_one_spike_changes_nothing(self):
+        self.assertAlmostEqual(self.days(lambda h: 950 if h in (100, 101) else 500 + 10 * h / 24.0,), 36, delta=12)
+
+    def test_deletion_starts_afresh(self):
+        saw = lambda h: 500 + 10 * h / 24.0 if h < 8 * DAY else 300 + 10 * (h - 8 * DAY) / 24.0
+        self.assertAlmostEqual(self.days(saw), 64, delta=3)
+        recent = lambda h: 500 + 10 * h / 24.0 if h < 12 * DAY else 300 + 10 * (h - 12 * DAY) / 24.0
+        self.assertIsNone(self.days(recent))
+
+    def test_no_guess(self):
+        rnd = random.Random(2)
+        walk = [rnd.gauss(600, 5) for _ in range(14 * DAY)]
+        for name, use in (("flat", lambda h: 600), ("noise", walk.__getitem__),
+                          ("falling", lambda h: 600 - h / 24.0), ("one big copy", lambda h: 400 if h < 170 else 700),
+                          ("stopped", lambda h: min(700, 400 + h * 2)), ("just started", lambda h: max(400, 400 + (h - 300) * 5)),
+                          ("too slow", lambda h: 500 + h / 24.0), ("weekly clean-up", lambda h: 500 + (h % 168) / 4.0)):
+            self.assertIsNone(self.days(use), name)
+        self.assertIsNone(self.days(lambda h: 500 + 10 * h / 24.0, hours=3 * DAY - 2))
+        self.assertIsNone(history.full_in_days([], T0))
+
+    def test_size_change_holes_and_old_data(self):
+        grown = lambda h: 1000 if h < 13 * DAY else 2000
+        self.assertIsNone(self.days(lambda h: 500 + 10 * h / 24.0, size=grown))
+        rows = [(T0 + h * 3600, int((500 + h) * GB), int((500 - h) * GB)) for h in range(0, 14 * DAY, 13)]
+        self.assertIsNone(history.full_in_days(rows, rows[-1][0] + 60))
+        rows = [(T0 + h * 3600, int((500 + h) * GB), int((500 - h) * GB)) for h in range(14 * DAY)]
+        self.assertIsNone(history.full_in_days(rows, rows[-1][0] + 5 * 3600))
+
+    def test_stored_hourly_per_node(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        h = History(os.path.join(folder, "h.db"), 90)
+        self.addCleanup(h.close)
+        for i in range(5 * DAY * 2):                                                    # twice an hour
+            t = T0 + i * 1800
+            used = int((500 + 20 * i / 48.0) * GB)
+            wrote = h.add_fs(t, "n01", [{"mount": "/a", "used": used, "avail": 1000 * GB - used},
+                                        {"mount": "/b", "used": GB, "avail": GB}])
+            self.assertEqual(wrote, i % 2 == 0)
+        self.assertEqual(list(h.forecasts("n01", t)), ["/a"])
+        self.assertAlmostEqual(h.forecasts("n01", t)["/a"], 20, delta=0.5)
+        self.assertEqual(h.forecasts("n02", t), {})
+        many = [{"mount": "/%d" % i, "used": 1 << 70 if i else 1, "avail": 1} for i in range(500)]
+        self.assertTrue(h.add_fs(T0, "n03", many))
+        self.assertEqual(len(h._query("SELECT * FROM fs_usage WHERE node='n03'", ())), 1)
 
 
 if __name__ == "__main__":

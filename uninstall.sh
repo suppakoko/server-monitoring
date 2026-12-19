@@ -8,7 +8,7 @@ for arg in "$@"; do
     case $arg in
         --purge) PURGE=1 ;;
         --yes|-y) YES=1 ;;
-        *) printf 'Usage: sudo ./uninstall.sh [--purge] [--yes]\n  --purge  also delete /etc/srvmon (settings, certificate), /var/lib/srvmon (history, SSH key) and the user srvmon\n'
+        *) printf 'Usage: sudo ./uninstall.sh [--purge] [--yes]\n  --purge  also delete /etc/srvmon (settings, certificate), /var/lib/srvmon (history, SSH key), phone codes and the user srvmon\n'
            case $arg in --help|-h) exit 0 ;; *) exit 2 ;; esac ;;
     esac
 done
@@ -26,20 +26,21 @@ if [ "$YES" -eq 0 ]; then
 fi
 
 PORT=$(sed -n 's/^[[:space:]]*port[[:space:]]*[=:][[:space:]]*\([0-9]*\).*/\1/p' /etc/srvmon/srvmon.conf 2>/dev/null | head -n 1)
-for unit in srvmon.service srvmon-helper.service; do
+for unit in srvmon-smart.timer srvmon-smart.service srvmon.service srvmon-helper.service; do
     if [ -f "/etc/systemd/system/$unit" ]; then
         systemctl disable --now "$unit" || { echo "ERROR: could not stop $unit; nothing was deleted" >&2; exit 1; }
     fi
 done
-rm -f /etc/systemd/system/srvmon.service /etc/systemd/system/srvmon-helper.service
+rm -f /etc/systemd/system/srvmon.service /etc/systemd/system/srvmon-helper.service \
+    /etc/systemd/system/srvmon-smart.service /etc/systemd/system/srvmon-smart.timer
 rm -rf /etc/systemd/system/srvmon.service.d /etc/systemd/system/srvmon-helper.service.d
 systemctl daemon-reload
 systemctl reset-failed srvmon.service srvmon-helper.service 2>/dev/null || true
 rm -f /etc/pam.d/srvmon /usr/local/bin/srvmonctl
-rm -rf /opt/srvmon
+rm -rf /opt/srvmon /run/srvmon-smart
 
 if [ "$PURGE" -eq 1 ]; then
-    rm -rf /etc/srvmon /var/lib/srvmon
+    rm -rf /etc/srvmon /var/lib/srvmon /var/lib/srvmon-helper
     if id srvmon >/dev/null 2>&1; then userdel srvmon; fi
     if getent group srvmon >/dev/null; then groupdel srvmon; fi
     echo "Removed, including settings and data."
@@ -48,4 +49,7 @@ else
 fi
 echo "Not touched:"
 echo "  - sub nodes: run there   sudo sh ./node-setup.sh --remove"
+if [ -d /var/backups/srvmon ]; then
+    echo "  - backups: /var/backups/srvmon holds secrets; delete it yourself if you no longer need them"
+fi
 echo "  - firewall: if you opened port ${PORT:-8443}/tcp, close it yourself"

@@ -14,6 +14,8 @@ Group=srvmon
 WorkingDirectory=/opt/srvmon
 Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONUTF8=1 PYTHONIOENCODING=utf-8 TMPDIR=/var/lib/srvmon
 ExecStart=/usr/bin/python3 -s -m srvmon web --config /etc/srvmon/srvmon.conf
+# Reads the conf again; nobody has to sign in again.
+ExecReload=/bin/kill -HUP $MAINPID
 # "always": a clean exit (for example a stray SIGTERM) must not leave it down unnoticed.
 Restart=always
 RestartSec=5
@@ -24,8 +26,8 @@ LimitNOFILE=8192
 MemoryMax=2G
 TasksMax=512
 
-# A port below 1024 needs one capability: install.sh writes it to
-# /etc/systemd/system/srvmon.service.d/port.conf when the conf asks for such a port.
+# A port below 1024, and ping on older systems, need one capability each. "srvmonctl restart" and
+# install.sh write them to /etc/systemd/system/srvmon.service.d/permissions.conf when the conf asks for it.
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 
@@ -39,6 +41,8 @@ ReadWritePaths=/var/lib/srvmon
 #  ProtectHome=read-only, not yes: "yes" covers /home and its disk usage disappears.
 #  no PrivateTmp: it adds mounts over /tmp. With "strict" /tmp is read-only here anyway.
 #  no PrivateDevices: it hides /dev/nvidia*.
+#  no ProtectClock: it implies a DeviceAllow rule that on some versions shuts out all other devices (GPUs).
+#    Without capabilities nobody can set the clock from here anyway.
 #  no ProtectProc/ProcSubset: they hide other users' processes and /proc/mdstat.
 ProtectHome=read-only
 ProtectKernelTunables=yes
@@ -46,7 +50,6 @@ ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectHostname=yes
-ProtectClock=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 RestrictRealtime=yes

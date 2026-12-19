@@ -15,15 +15,15 @@ if [ $# -gt 1 ]; then
 fi
 RUN=srvmon-e2e-$$
 IMAGE=srvmon-e2e-image:$(printf %s "$BASE" | tr -c 'A-Za-z0-9\n' '-')
-MAIN=$RUN-main N1=$RUN-n1 N2=$RUN-n2 N3=$RUN-n3 NET=$RUN-net VOL=$RUN-home
+MAIN=$RUN-main N1=$RUN-n1 N2=$RUN-n2 N3=$RUN-n3 PROXY=$RUN-proxy NET=$RUN-net VOL=$RUN-home
 LOG=$(mktemp)
 CTL=/usr/local/bin/srvmonctl
 
 cleanup() {
     if [ -n "${KEEP:-}" ]; then
-        echo "KEEP set: docker rm -f $MAIN $N1 $N2 $N3; docker network rm $NET; docker volume rm $VOL"
+        echo "KEEP set: docker rm -f $MAIN $N1 $N2 $N3 $PROXY; docker network rm $NET; docker volume rm $VOL"
     else
-        docker rm -f "$MAIN" "$N1" "$N2" "$N3" >/dev/null 2>&1
+        docker rm -f "$MAIN" "$N1" "$N2" "$N3" "$PROXY" >/dev/null 2>&1
         docker network rm "$NET" >/dev/null 2>&1
         docker volume rm "$VOL" >/dev/null 2>&1
     fi
@@ -50,6 +50,12 @@ api() {
     docker exec "$MAIN" python3 /root/src/tests/e2e/api.py "$1" 2>&1 | tee -a "$LOG"
     case ${PIPESTATUS[0]} in 0|3) ;; *) bad "phase $1 did not end normally" ;; esac
 }
+ops() {
+    docker exec "$MAIN" python3 /root/src/tests/e2e/ops.py "$@" 2>&1 | tee -a "$LOG"
+    case ${PIPESTATUS[0]} in 0|3) ;; *) bad "ops $1 did not end normally" ;; esac
+}
+# until SECONDS COMMAND...: repeats the command until it succeeds
+until_ok() { local end=$(($(date +%s) + $1)); shift; until "$@"; do [ "$(date +%s)" -lt $end ] || return 1; sleep 2; done; }
 guided() { # SCENARIO [VALUE...]; as the admin alice, or as root for as_root
     local who=alice; [ "$1" != as_root ] || who=root
     docker exec -u "$who" -e TRANSCRIPT="${TRANSCRIPT:-}" "$MAIN" python3 /opt/guided.py "$@" 2>&1 | tee -a "$LOG"
@@ -62,9 +68,11 @@ docker build -q --build-arg "BASE=$BASE" -t "$IMAGE" "$HERE" || exit 1
 docker network create --internal "$NET" >/dev/null || exit 1
 docker volume create "$VOL" >/dev/null || exit 1
 
+# Older systems do not let everybody ping; docker would hide that.
+PING=(); case $BASE in almalinux:8) PING=(--sysctl "net.ipv4.ping_group_range=1 0") ;; esac
 # SYS_ADMIN (not --privileged) lets systemd build the file system sandboxes of the units.
 docker run -d --name "$MAIN" --hostname e2e-main --network "$NET" --cgroupns private --cap-add SYS_ADMIN \
-    --security-opt writable-cgroups=true --tmpfs /run --tmpfs /run/lock --tmpfs /tmp \
+    --security-opt writable-cgroups=true "${PING[@]}" --tmpfs /run --tmpfs /run/lock --tmpfs /tmp \
     -v "$VOL:/home" "$IMAGE" >/dev/null || exit 1
 docker run -d --name "$N1" --hostname n01 --network "$NET" "$IMAGE" /start-node.sh >/dev/null || exit 1
 docker run -d --name "$N2" --hostname n02 --network "$NET" --network-alias n02.e2e "$IMAGE" /start-node.sh >/dev/null || exit 1
@@ -86,7 +94,7 @@ printf '%s\n' 'alice:Alice-pw 1' 'bob:Bob-pw 1' 'carol:Carol-pw 1' 'dave:Dave-pw
 usermod -L carol; chage -E 1 dave; usermod -s /usr/sbin/nologin erin" || exit 1
 
 step "install.sh: refusals change nothing"
-untouched() { ms '[ ! -e /opt/srvmon ] && [ ! -e /etc/srvmon ] && [ ! -e /var/lib/srvmon ] && ! id srvmon 2>/dev/null'; }
+untouched() { ms '! ls /etc/systemd/system/srvmon* 2>/dev/null && [ ! -e /var/lib/srvmon-helper ] && [ ! -e /opt/srvmon ] && [ ! -e /etc/srvmon ] && [ ! -e /var/lib/srvmon ] && ! id srvmon 2>/dev/null'; }
 check "not as root" refused docker exec -u bob "$MAIN" sh /root/src/install.sh --yes
 docker exec -d "$MAIN" python3 -c 'import socket,time; s=socket.socket(); s.bind(("0.0.0.0",8443)); s.listen(1); time.sleep(600)'
 sleep 1
@@ -100,10 +108,12 @@ m pkill -f 's.bind' ; sleep 0.5
 step "install.sh"
 check "installation succeeds" m /root/src/install.sh --yes
 check "both services are active" m systemctl is-active srvmon srvmon-helper
+check "the disk-health timer runs" m systemctl is-active srvmon-smart.timer
+check "without smartctl the reading still succeeds" ms 'systemctl start srvmon-smart && [ "$(cat /run/srvmon-smart/smart.txt)" = "@@end" ]'
 check "both services are enabled" m systemctl is-enabled srvmon srvmon-helper
 # Older systemd does not know every directive and warns; that must not stop the services (checked above).
 [ "$(m systemctl --version | sed -n '1s/^systemd \([0-9]*\).*/\1/p')" -lt 247 ] ||
-    check "no unknown directive or sandbox warning in the units" refused ms 'systemd-analyze verify /etc/systemd/system/srvmon.service 2>&1 | grep srvmon'
+    check "no unknown directive or sandbox warning in the units" refused ms 'systemd-analyze verify /etc/systemd/system/srvmon*.service /etc/systemd/system/srvmon-smart.timer 2>&1 | grep srvmon'
 check "web runs as srvmon without any capability" ms 'p=$(systemctl show -p MainPID srvmon | cut -d= -f2); [ "$(ps -o user= -p $p)" = srvmon ] && grep -q "^CapBnd:.*0000000000000000" /proc/$p/status && grep -q "^NoNewPrivs:.1" /proc/$p/status'
 check "conf and key: root:srvmon 640" ms '[ "$(stat -c "%U:%G %a" /etc/srvmon/srvmon.conf /etc/srvmon/tls/key.pem | sort -u)" = "root:srvmon 640" ]'
 check "data folder: srvmon 700, SSH key 600" ms '[ "$(stat -c "%U %a" /var/lib/srvmon /var/lib/srvmon/.ssh/id_ed25519 | tr "\n" " ")" = "srvmon 700 srvmon 600 " ]'
@@ -164,7 +174,7 @@ check "authorized_keys has the restrictions" docker exec "$N1" grep -q "^from=\"
 check "srvmon may run this one command with sudo" docker exec -u srvmon "$N1" sudo -n -l /usr/local/sbin/srvmon-node-action shutdown
 check "srvmon may run nothing else with sudo" refused docker exec -u srvmon "$N1" sudo -n /bin/true
 check "a key login from another address is refused" refused ms "cp /var/lib/srvmon/.ssh/id_ed25519 /tmp/k && ssh -i /tmp/k -b 127.0.0.1 -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null srvmon@$IP1 true"
-ms "sed -i 's/^#interval = .*/interval = 2/; s/^#ssh_timeout = .*/ssh_timeout = 4/' /etc/srvmon/srvmon.conf; rm -f /tmp/k"
+ms "sed -i '0,/^#interval = .*/s//interval = 2/; s/^#ssh_timeout = .*/ssh_timeout = 4/' /etc/srvmon/srvmon.conf; rm -f /tmp/k"
 check "srvmonctl restart" m $CTL restart
 check "srvmonctl check: everything is ready" has "Everything is ready" m $CTL check
 for c in "$N1" "$MAIN"; do
@@ -264,6 +274,172 @@ docker exec "$N1" rm -f /root/node-setup.sh
 guided plain "$IP1"
 m $CTL remove-node n01 >/dev/null
 m rm -f /usr/local/bin/ssh
+step "checks, reload"
+docker cp -q "$HERE/sink.py" "$N3:/sink.py"
+docker exec -d "$N3" python3 /sink.py
+ms "sed -i 's/^interval = .*/interval = 2/' /etc/srvmon/srvmon.conf; $CTL restart >/dev/null"
+sleep 3
+ops checks
+guided new_check
+
+step "notifications"
+ops conf notify "smtp_host = n03.e2e" "smtp_port = 2525" "smtp_security = none" "mail_from = srvmon@example.org" \
+    "mail_to = admin@example.org" "webhook_kind = generic" "webhook_url = http://n03.e2e:8080/hook/very-secret-part"
+m $CTL reload >/dev/null
+check "notify-test: both channels" has "Accepted by the other side" m $CTL notify-test
+check "the test mail arrived" docker exec "$N3" grep -q '^To: admin@example.org' /var/log/sink.mail
+check "the test webhook arrived" docker exec "$N3" grep -q '"type": "test"' /var/log/sink.hook
+docker stop -t 2 "$N2" >/dev/null
+hook() { docker exec "$N3" grep -q "$1" /var/log/sink.hook; }
+mails() { [ "$(docker exec "$N3" grep -c '^=====' /var/log/sink.mail)" -ge "$1" ]; }
+check "node down: webhook" until_ok 120 hook '"n02"'
+check "node down: mail" until_ok 60 mails 2
+lines=$(docker exec "$N3" sh -c 'wc -l < /var/log/sink.hook')
+docker start "$N2" >/dev/null
+back() { docker exec "$N3" sh -c "tail -n +$((lines + 1)) /var/log/sink.hook" | grep -q '"n02"'; }
+check "node is back: webhook" until_ok 150 back
+check "node is back: mail" until_ok 60 mails 3
+check "the secret webhook address is in no log" ms '! journalctl --no-pager | grep -q very-secret-part && ! grep -rqs very-secret-part /var/lib/srvmon'
+
+step "disk health"
+for c in "$MAIN" "$N2"; do
+    # A device node without permission to use it: the fake smartctl never opens it.
+    docker exec -i "$c" sh -c 'mknod /dev/sdy b 8 384; mknod /dev/sdz b 8 400; cat > /usr/sbin/smartctl; printf "#!/bin/sh\ncat /etc/e2e-disks\n" > /usr/local/bin/lsblk
+        printf "sdy disk\nsdz disk\n" > /etc/e2e-disks; echo PASSED > /etc/e2e-smart
+        cp /usr/local/bin/lsblk /usr/bin/lsblk; chmod 755 /usr/sbin/smartctl /usr/bin/lsblk' <<'EOF'
+#!/bin/sh
+[ ! -e /etc/e2e-slow ] || { trap "" TERM; sleep 40; }
+cat <<END
+=== START OF INFORMATION SECTION ===
+Device Model:     E2E DISK
+Serial Number:    0
+Rotation Rate:    7200 rpm
+
+=== START OF READ SMART DATA SECTION ===
+SMART overall-health self-assessment test result: $(cat /etc/e2e-smart)
+
+ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE
+  5 Reallocated_Sector_Ct   0x0033   100   100   010    Pre-fail  Always       -       0
+  9 Power_On_Hours          0x0032   095   095   000    Old_age   Always       -       1234
+194 Temperature_Celsius     0x0022   031   040   000    Old_age   Always       -       31
+END
+EOF
+done
+check "srvmon-smart.service reads the disk" ms 'systemctl start srvmon-smart && grep -q "E2E DISK" /run/srvmon-smart/smart.txt'
+check "smart.txt: root's, readable for everybody" ms '[ "$(stat -c "%U %a" /run/srvmon-smart/smart.txt)" = "root 644" ]'
+m $CTL restart >/dev/null
+ops smart
+ops lostdisk
+# Stopping while disks are being read, here and on a sub node, must not end in a kill.
+for c in "$MAIN" "$N2"; do docker exec "$c" touch /etc/e2e-slow; done
+m systemctl restart srvmon
+check "a slow reading is going on on n02" until_ok 30 docker exec "$N2" pgrep -x smartctl
+m systemctl start --no-block srvmon-smart
+check "a slow reading is going on here" until_ok 10 m pgrep -x smartctl
+t0=$(date +%s)
+m systemctl stop srvmon-smart srvmon srvmon-helper
+t1=$(($(date +%s) - t0))
+limit=$(m systemctl show -p TimeoutStopUSec srvmon | awk -F= '{n = split($2, f, " "); for (i = 1; i <= n; i++) t += f[i] ~ /min$/ ? f[i] * 60 : f[i] + 0; print t}')
+[ $t1 -lt "$limit" ] && ok "stopped in $t1 s, limit $limit s" || bad "stopped in $t1 s, limit $limit s"
+check "none of the services counts as failed" ms 'for u in srvmon srvmon-helper srvmon-smart; do echo "$u $(systemctl show -p Result $u)"; [ "$(systemctl show -p Result $u)" = Result=success ] || exit 1; done'
+check "nothing had to be killed" refused ms 'journalctl -u srvmon -u srvmon-helper -u srvmon-smart --no-pager | grep -iE "SIGKILL|timed out|status=9"'
+for c in "$MAIN" "$N2"; do docker exec "$c" rm /etc/e2e-slow; done
+m $CTL restart >/dev/null
+
+step "access from outside: nginx in front, phone codes"
+guided totp_cancelled
+guided totp
+check "totp list" [ "$(m $CTL totp list | head -n 1)" = alice ]
+check "codes: folder and file are root's alone" ms '[ "$(stat -c "%U %a" /etc/srvmon/totp /etc/srvmon/totp/alice | tr "\n" " ")" = "root 700 root 600 " ]'
+NG=$(mktemp -d)
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=monitor.example.org -keyout "$NG/privkey.pem" -out "$NG/fullchain.pem" 2>/dev/null
+m cat /etc/srvmon/tls/cert.pem > "$NG/srvmon-cert.pem"
+sed "s/192\.0\.2\.10:8443/$IPM:8443/" "$REPO/deploy/nginx-srvmon.conf.example" > "$NG/srvmon.conf"
+docker create --name "$PROXY" --network "$NET" nginx:1.27-alpine >/dev/null
+docker cp -q "$NG/srvmon.conf" "$PROXY:/etc/nginx/conf.d/default.conf"
+docker cp -q "$NG/srvmon-cert.pem" "$PROXY:/etc/nginx/srvmon-cert.pem"
+mkdir -p "$NG/le/live/monitor.example.org"; mv "$NG/privkey.pem" "$NG/fullchain.pem" "$NG/le/live/monitor.example.org/"
+docker cp -q "$NG/le" "$PROXY:/etc/letsencrypt"
+docker start "$PROXY" >/dev/null
+rm -rf "$NG"
+IPP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$PROXY")
+ops conf proxy "trusted = $IPP" "public_host = monitor.example.org"
+m $CTL reload >/dev/null
+check "doctor: outside access without phone codes is a problem" has "Linux password alone" m $CTL doctor
+check "check: fails loudly for the same reason" refused m $CTL check
+ops conf auth "totp = external"
+m $CTL restart >/dev/null
+sleep 3
+ops outside "$IPP" "$IPM" "$IPM"
+
+step "doctor, backup, restore"
+m $CTL doctor > /tmp/$RUN.doctor; rc=$?
+sed 's/^/      /' /tmp/$RUN.doctor; rm -f /tmp/$RUN.doctor
+[ $rc = 0 ] && ok "doctor finds no problem" || bad "doctor finds no problem"
+check "doctor in Korean" has "서버 n02: 연결됨" m $CTL --lang ko doctor
+check "backup" has "It contains secrets" m $CTL backup /root/b.tar.gz
+ops evil
+check "backup: root's alone" ms '[ "$(stat -c "%U %a" /root/b.tar.gz)" = "root 600" ]'
+check "backup does not overwrite" has "exists already" m $CTL backup /root/b.tar.gz
+before=$(keep)
+rows() { m python3 -c 'import sqlite3; print(sqlite3.connect("file:/var/lib/srvmon/history.db?mode=ro", uri=True).execute("select count(*) from samples").fetchone()[0])'; }
+old_rows=$(rows)
+ms "$CTL remove-node n02; $CTL totp remove alice; systemctl stop srvmon; rm -f /var/lib/srvmon/history.db* /etc/srvmon/tls/*.pem; echo rubbish > /var/lib/srvmon/events.db; echo rubbish >> /etc/srvmon/srvmon.conf" >/dev/null 2>&1
+check "restore asks first" has "add --yes" m $CTL restore /root/b.tar.gz
+ms 'cp /root/src/LICENSE /root/not-a-backup.tar.gz'
+check "restore refuses another file" has "not made by srvmonctl backup" m $CTL restore /root/not-a-backup.tar.gz --yes
+check "restore" has "Restored and running" m $CTL restore /root/b.tar.gz --yes
+[ "$(keep)" = "$before" ] && ok "conf, certificate and keys are back" || bad "conf, certificate and keys are back"
+[ "$(rows)" -ge "$old_rows" ] && [ "$old_rows" -gt 0 ] && ok "history is back ($old_rows minutes)" || bad "history is back"
+check "phone code is back" ms '[ "$(stat -c "%U %a" /etc/srvmon/totp/alice)" = "root 600" ]'
+check "data folder belongs to srvmon alone" ms '[ -z "$(find /var/lib/srvmon ! -user srvmon)" ] && [ "$(stat -c %a /var/lib/srvmon/.ssh/id_ed25519)" = 600 ]'
+check "the state before was saved" ms 'ls /var/backups/srvmon/before-restore-*.tar.gz && [ "$(stat -c %a /var/backups/srvmon)" = 700 ]'
+check "servers are connected again" has "server n02: connected" m $CTL doctor
+
+step "update"
+ms 'rm -rf /root/new /root/bad; cp -R /root/src /root/new; sed -i "s/^__version__.*/__version__ = \"9.0.0\"/" /root/new/srvmon/__init__.py
+    cp -R /root/new /root/bad; sed -i "s/9.0.0/9.0.1/" /root/bad/srvmon/__init__.py; printf "\nraise SystemExit(\"broken on purpose\")\n" >> /root/bad/srvmon/web.py
+    echo "# changed" >> /root/bad/deploy/srvmon.service; rm /root/bad/deploy/srvmon-smart.timer.x 2>/dev/null; true'
+before=$(keep)
+check "update asks first" has "add --yes" m $CTL update /root/new
+check "update" has "Updated: " m $CTL update /root/new --yes
+check "the same again: nothing to do" has "already the same" m $CTL update
+check "a broken version is taken back" has "version 9.0.0 is back and running" m $CTL update /root/bad --yes
+check "program and units are the old ones" ms 'grep -q 9.0.0 /opt/srvmon/srvmon/__init__.py && ! grep -q "# changed" /etc/systemd/system/srvmon.service && ! ls -d /opt/srvmon.* 2>/dev/null'
+# /root/hang starts but never answers.
+ms 'cp -R /root/new /root/hang; sed -i "s/9.0.0/9.0.2/" /root/hang/srvmon/__init__.py; printf "\nimport time\ntime.sleep(900)\n" >> /root/hang/srvmon/web.py'
+old_one() { ms 'grep -q 9.0.0 /opt/srvmon/srvmon/__init__.py && ! ls -d /opt/srvmon.* 2>/dev/null && systemctl is-active srvmon srvmon-helper'; }
+log_has() { m grep -q "$1" /var/log/srvmon-update.log; }
+ms 'cp /root/src/tests/e2e/guided.py /opt/guided.py; chmod 644 /opt/guided.py'
+guided update_stopped /root/hang
+check "after Ctrl-C: the old version, nothing left over" old_one
+m rm -f /var/log/srvmon-update.log
+docker exec -d "$MAIN" $CTL update /root/bad --yes
+check "(update is running)" until_ok 60 log_has "starting the services"
+m pkill -KILL -o -f "srvmonctl update"      # what is shown on the terminal dies, as with a lost connection
+check "lost connection: it ends by itself" until_ok 120 log_has "is back and running"
+check "after the lost connection: the old version, nothing left over" old_one
+kill_update() { m pkill -KILL -f "srvmonctl update"; [ "${1:-}" = "installer lives on" ] || m pkill -KILL -f "hang/install.sh"; }
+for how in "power cut" "power cut between two steps" "installer lives on"; do
+    m rm -f /var/log/srvmon-update.log
+    docker exec -d "$MAIN" $CTL update /root/hang --yes
+    check "(update is running)" until_ok 60 log_has "starting the services"
+    kill_update "$how"
+    [ "$how" != "power cut between two steps" ] || m rm -rf /opt/srvmon  # old folder away, new one not there yet
+    check "$how: the next run notices and puts the old version back" has "is back and running" m $CTL update /root/new --yes
+    check "$how: the old version, nothing left over" old_one
+done
+m rm -f /var/log/srvmon-update.log
+docker exec -d "$MAIN" $CTL update /root/hang --yes
+until_ok 60 log_has "starting the services"
+kill_update
+check "doctor reports an update that was cut off" has "was cut off" m $CTL doctor
+m $CTL update /root/new --yes >/dev/null
+check "only three automatic backups are kept" ms '[ "$(ls /var/backups/srvmon/before-* | wc -l)" = 3 ]'
+check "both services run" m systemctl is-active srvmon srvmon-helper srvmon-smart.timer
+[ "$(keep)" = "$before" ] && ok "update and rollback left conf and keys alone" || bad "update and rollback left conf and keys alone"
+check "stopped services are a problem for doctor" has "not running" ms "systemctl stop srvmon; $CTL doctor; systemctl start srvmon"
+m $CTL health
 api lockout
 before=$(keep)
 check "upgrade (run install.sh again)" has "keeping the existing /etc/srvmon/srvmon.conf" m /root/src/install.sh --yes
@@ -271,12 +447,68 @@ check "upgrade (run install.sh again)" has "keeping the existing /etc/srvmon/srv
 check "a different --port on an upgrade is refused" refused m /root/src/install.sh --yes --port 9999
 ms "sed -i 's/^port = .*/port = 443/' /etc/srvmon/srvmon.conf"
 check "port 443 after running install.sh again" has "answer correctly" m /root/src/install.sh --yes
-check "with one capability only" ms 'p=$(systemctl show -p MainPID srvmon | cut -d= -f2); grep -q "^CapBnd:.*0000000000000400" /proc/$p/status'
+# The port needs NET_BIND_SERVICE; the ping check needs NET_RAW too, where not everybody may ping.
+CAPS=0000000000000400; [ ${#PING[@]} = 0 ] || CAPS=0000000000002400
+check "with the permissions it needs and no more ($CAPS)" has "$CAPS" ms 'p=$(systemctl show -p MainPID srvmon | cut -d= -f2); grep "^CapBnd:" /proc/$p/status'
 check "uninstall.sh" m /opt/srvmon/uninstall.sh --yes
 check "services and program are gone, settings and data stay" ms '[ ! -e /opt/srvmon ] && [ ! -e /usr/local/bin/srvmonctl ] && [ ! -e /etc/systemd/system/srvmon.service ] && [ -f /etc/srvmon/srvmon.conf ] && [ -f /var/lib/srvmon/history.db ] && ! pgrep -u srvmon'
 check "install again on the kept settings" m /root/src/install.sh --yes
 check "uninstall.sh --purge" m /opt/srvmon/uninstall.sh --purge --yes
 check "nothing is left" untouched
+
+step "upgrade from 1.1"
+OLD=ffc15b3      # srvmon 1.1.0
+m rm -rf /var/backups/srvmon     # they outlive even --purge
+if git -C "$REPO" cat-file -e "$OLD^{commit}" 2>/dev/null; then
+    git -C "$REPO" archive "$OLD" | docker exec -i "$MAIN" sh -c 'mkdir -p /root/old && tar -C /root/old -xf -'
+    check "install 1.1 on port 443" m /root/old/install.sh --yes --port 443
+    ms "$CTL add-node n02 n02.e2e --yes" >/dev/null
+    old_rows=0
+    until_ok 100 sh -c "docker exec $MAIN python3 -c 'import sqlite3,sys; sys.exit(sqlite3.connect(\"/var/lib/srvmon/history.db\").execute(\"select count(*) from samples\").fetchone()[0] == 0)'"
+    old_rows=$(rows); before=$(keep)
+    ms 'cp -p /etc/srvmon/srvmon.conf /root/conf.good; sed -i "0,/^\\[auth\\]/s//[auth]\\npam_service = sshd/" /etc/srvmon/srvmon.conf'
+    for how in "/root/src/install.sh --yes" "/root/src/deploy/srvmonctl update /root/src --yes"; do
+        check "1.1 conf with pam_service = sshd: ${how##*/} says what to do" has "pam_service: must be srvmon" m $how
+        check "... and has changed nothing" ms 'grep -q "\"1.1" /opt/srvmon/srvmon/__init__.py && [ ! -e /etc/systemd/system/srvmon-smart.timer ] && ! ls /opt/srvmon.* /var/backups/srvmon/before-update* 2>/dev/null && systemctl is-active srvmon'
+    done
+    ms 'cp -p /root/conf.good /etc/srvmon/srvmon.conf'
+    # A new version that converts the databases and only then turns out not to work.
+    ms 'systemctl stop srvmon; runuser -u srvmon -- python3 -' <<'EOF'
+import sqlite3, time
+db = sqlite3.connect("/var/lib/srvmon/history.db")
+now = int(time.time()) // 60 * 60
+columns = [r[1] for r in db.execute("PRAGMA table_info(user_cpu)")]
+for i in range(2000):
+    row = {"t": now - 60 * (i + 5), "node": "n02", "user": "olduser", "core_seconds": 30.0}
+    db.execute("INSERT INTO user_cpu(%s) VALUES(%s)" % (", ".join(columns), ", ".join("?" * len(columns))),
+               [row[c] for c in columns])
+db.commit()
+EOF
+    m systemctl start srvmon; m $CTL restart >/dev/null
+    used() { m python3 /root/src/tests/e2e/ops.py usage olduser | tail -n 1; }
+    until_ok 60 sh -c "docker exec $MAIN python3 /root/src/tests/e2e/ops.py usage olduser >/dev/null 2>&1"     # 1.1 does not wait for its start
+    before_usage=$(used)
+    ms 'rm -rf /root/late; cp -R /root/src /root/late; sed -i "s/^__version__.*/__version__ = \"9.1.0\"/" /root/late/srvmon/__init__.py
+        printf "\ndef _broken(self):\n    raise ApiError(418, \"x\", \"x\")\n\n\nHandler.session = _broken\n" >> /root/late/srvmon/web.py'
+    check "failed update from 1.1: 1.1 is back, the lost minutes are named" has "are missing" m /root/late/deploy/srvmonctl update /root/late --yes
+    check "it really is 1.1, and runs" ms 'grep -q "\"1.1" /opt/srvmon/srvmon/__init__.py && systemctl is-active srvmon srvmon-helper && ! ls /opt/srvmon.* 2>/dev/null'
+    after_usage=$(used)
+    [ "$before_usage" = "$after_usage" ] && [ "${before_usage%% *}" != 0 ] && ok "use per person is the same as before: $after_usage" || bad "use per person: before $before_usage, after $after_usage"
+    check "no database of the newer version is left for 1.1" ms '[ "$(ls /var/lib/srvmon/*.db)" = /var/lib/srvmon/history.db ]'
+    before=$(keep)
+    check "update from 1.1 with the new srvmonctl" has "Updated: 1.1" m /root/src/deploy/srvmonctl update /root/src --yes
+    [ "$(used)" = "$before_usage" ] && ok "this version shows the same use per person" || bad "this version shows the same use per person: $(used) instead of $before_usage"
+    check "and install.sh once more" has "answer correctly" m /root/src/install.sh --yes
+    [ "$(keep)" = "$before" ] && ok "conf, certificate and keys of 1.1 are unchanged" || bad "conf, certificate and keys of 1.1 are unchanged"
+    [ "$(rows)" -ge "$old_rows" ] && [ "$old_rows" -gt 0 ] && ok "history of 1.1 is kept ($old_rows)" || bad "history of 1.1 is kept ($old_rows)"
+    check "one permission file, the old one is gone" ms '[ "$(ls /etc/systemd/system/srvmon.service.d)" = permissions.conf ]'
+    check "new timer runs, new folders exist" ms 'systemctl is-active srvmon-smart.timer && [ "$(stat -c "%U %a" /etc/srvmon/totp)" = "root 700" ]'
+    check "doctor understands a 1.1 conf" has "server n02" m $CTL doctor
+    check "uninstall.sh --purge" m /opt/srvmon/uninstall.sh --purge --yes
+    check "nothing is left" untouched
+else
+    echo "commit $OLD is not in this copy of the repository: skipped"
+fi
 
 echo
 passed=$(grep -c '^ok - ' "$LOG"); failures=$(grep -c '^FAIL - ' "$LOG")

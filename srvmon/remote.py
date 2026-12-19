@@ -1,19 +1,75 @@
 """Run commands on sub nodes over SSH, and any child process with a hard limit on time and output."""
 import hashlib
 import os
+import queue
 import selectors
 import shlex
 import signal
 import subprocess
 import tempfile
+import threading
 import time
+import traceback
 
 MAX_OUTPUT = 8 * 1024 * 1024        # a broken or hostile node must not exhaust memory ...
 MAX_STDERR = 1024 * 1024            # ... or the disk
 _STDERR_CHECK = 0.05                # seconds between looks at the size of stderr
 TIMED_OUT = 124
+CANCELLED = 125
 # Unix socket paths are limited to ~104 bytes and ssh appends a 17-byte suffix while binding.
 _MAX_CONTROL_PATH = 104 - 18
+
+
+class Workers(object):
+    """A small thread pool whose threads never keep the process from ending. ThreadPoolExecutor
+    joins its threads at exit, so one slow name lookup could hold up a service stop."""
+
+    def __init__(self, size):
+        self._size = size
+        self._tasks = queue.Queue()
+        self._threads = []
+        self._open = 0              # tasks taken on and not finished
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def submit(self, func, *args):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("the pool is closed")
+            self._tasks.put((func, args))
+            self._open += 1
+            if len(self._threads) < min(self._size, self._open):    # so nothing waits behind a stuck task
+                t = threading.Thread(target=self._work)
+                t.daemon = True
+                self._threads.append(t)
+                t.start()
+
+    def _work(self):
+        while True:
+            task = self._tasks.get()
+            if task is None:
+                return
+            try:
+                task[0](*task[1])
+            except Exception:
+                traceback.print_exc()
+            finally:
+                with self._lock:
+                    self._open -= 1
+
+    def close(self):
+        """No new tasks; threads end after the tasks already taken on. Does not wait."""
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                for _ in self._threads:
+                    self._tasks.put(None)
+
+    def join(self, deadline):
+        """Wait until time.monotonic() = deadline at most. True if all threads have ended."""
+        for t in list(self._threads):
+            t.join(max(0.0, deadline - time.monotonic()))
+        return not any(t.is_alive() for t in self._threads)
 
 
 def _ssh_dir(cfg):
@@ -44,16 +100,20 @@ def ssh_argv(cfg, node):
         opts += ["ControlMaster=auto", "ControlPath=%s" % ctl, "ControlPersist=60"]
     else:
         opts += ["ControlMaster=no", "ControlPath=none"]
-    argv = ["ssh", "-T", "-x", "-a", "-i", os.path.join(_ssh_dir(cfg), "id_ed25519")]
+    # -F /dev/null: no ssh configuration is read, so a planted ~/.ssh/config cannot run anything.
+    argv = ["ssh", "-F", "/dev/null", "-T", "-x", "-a", "-i", os.path.join(_ssh_dir(cfg), "id_ed25519")]
     for opt in opts:
         argv += ["-o", opt]
     return argv + ["-p", str(node.ssh_port), "-l", node.ssh_user, "--", node.address]
 
 
-def run_argv(argv, input=None, timeout=15, env=None):
+def run_argv(argv, input=None, timeout=15, env=None, cancel=None):
     """(rc, stdout, stderr) as text; never raises for a failing command. rc 124 = timed out, 127 = not started.
 
-    The child gets its own process group, which is killed as a whole on timeout."""
+    The child gets its own process group, which is killed as a whole on timeout, and within a moment
+    (rc 125) once the threading.Event `cancel` is set."""
+    if cancel is not None and cancel.is_set():
+        return CANCELLED, "", "cancelled"
     data = input.encode("utf-8") if isinstance(input, str) else (input or b"")
     # stderr goes to a file, not a pipe: OpenSSH keeps stderr open in the ControlPersist
     # background process, so waiting for EOF on it would block for as long as that lives.
@@ -69,7 +129,7 @@ def run_argv(argv, input=None, timeout=15, env=None):
             return 127, "", "cannot run %s: %s" % (argv[0], e)
         problem, out = None, b""
         try:
-            problem, out = _pump(proc, data, err, time.monotonic() + timeout)
+            problem, out = _pump(proc, data, err, time.monotonic() + timeout, cancel)
         finally:
             if problem or proc.poll() is None:
                 _kill_group(proc)
@@ -82,16 +142,18 @@ def run_argv(argv, input=None, timeout=15, env=None):
         if problem == "timeout":
             return TIMED_OUT, text, "timed out after %g s" % timeout
         if problem:
-            return 1, "", problem
+            return CANCELLED if problem == "cancelled" else 1, "", problem
         err.seek(0)
         return proc.returncode, text, err.read(65536).decode("utf-8", "replace")
 
 
-def _pump(proc, data, err, deadline):
+def _pump(proc, data, err, deadline, cancel=None):
     """Feed stdin and read stdout until EOF and exit. Returns (problem or None, stdout)."""
     chunks, size = [], 0
 
     def trouble():
+        if cancel is not None and cancel.is_set():
+            return "cancelled"
         if os.fstat(err.fileno()).st_size > MAX_STDERR:
             return "too much output"
         return "timeout" if time.monotonic() >= deadline else None
@@ -152,7 +214,7 @@ def _kill_group(proc):
         pass                            # stuck in the kernel; Popen reaps it later
 
 
-def run(cfg, node, remote_cmd, input=None, timeout=15):
+def run(cfg, node, remote_cmd, input=None, timeout=15, cancel=None):
     """Run `remote_cmd` on a sub node -> (rc, out, err).
 
     A string is handed to the remote shell as is; a list is quoted word by word."""
@@ -160,7 +222,7 @@ def run(cfg, node, remote_cmd, input=None, timeout=15):
         raise ValueError("%s is the main node; SSH is for sub nodes" % node.name)
     if not isinstance(remote_cmd, str):
         remote_cmd = " ".join(shlex.quote(a) for a in remote_cmd)
-    rc, out, err = run_argv(ssh_argv(cfg, node) + [remote_cmd], input=input, timeout=timeout)
+    rc, out, err = run_argv(ssh_argv(cfg, node) + [remote_cmd], input=input, timeout=timeout, cancel=cancel)
     if rc == TIMED_OUT:
         # The shared connection is probably dead. Forget it, so the next call connects afresh.
         ctl = control_path(cfg, node)

@@ -1,11 +1,15 @@
 """Drives "srvmonctl add-node" (guided mode) like a person at a terminal; runs inside the main-node container
 as the admin alice. Usage: guided.py SCENARIO [VALUE...]. Standard library only.
 TRANSCRIPT=1 prints everything that appeared on the screen."""
+import base64
+import hashlib
+import hmac
 import os
 import pty
 import re
 import select
 import signal
+import struct
 import sys
 import time
 
@@ -242,6 +246,63 @@ def plain(address):
     s.reply("assword for alice: ", NODE)
     s.expect("연결 성공: ")
     check("the straight way", s.end() == 0, s.text)
+
+
+def phone(secret, when=None):
+    """What an authenticator app shows; written here from RFC 6238, not with srvmon's own code."""
+    digest = hmac.new(base64.b32decode(secret), struct.pack(">Q", int(when or time.time()) // 30), hashlib.sha1).digest()
+    at = digest[-1] & 15
+    return "%06d" % ((struct.unpack(">I", digest[at:at + 4])[0] & 0x7fffffff) % 1000000)
+
+
+def totp():
+    s = Screen(KO, args=("totp", "add", "alice"))
+    s.expect("설정 키 입력")
+    s.expect("otpauth://totp/srvmon:alice?secret=")
+    s.read(1)
+    secret = re.search(r"secret=([A-Z2-7]{32})&", s.text).group(1)
+    check("the key is also shown for typing", " ".join(secret[i:i + 4] for i in range(0, 32, 4)) in s.text, s.text)
+    check("QR code drawn", s.text.count("\x1b[30;107m") == 22, s.text.count("\x1b[30;107m"))
+    s.reply("숫자 6자리", "12345x")
+    s.reply("맞지 않습니다", "000000" if phone(secret) != "000000" else "111111")
+    s.expect("맞지 않습니다")
+    s.reply("숫자 6자리", phone(secret))
+    s.expect("끝났습니다")
+    check("totp add: two wrong codes, then the right one", s.end() == 0, s.text)
+
+
+def totp_cancelled():
+    s = Screen("C", args=("totp", "add", "bob"))
+    s.expect("Code shown by the app")
+    s.interrupt()
+    check("totp add: Ctrl-C saves nothing", s.end() == 130, s.text)
+
+
+def new_check():
+    s = Screen(KO, args=("add-check",))
+    s.reply("1, 2, 3 중 하나 [1]: ", "2")
+    s.reply("   주소: ", "n02.e2e")
+    s.reply("여기에 쓸 수 없는 값입니다", "n02.e2e:22")
+    s.reply("   이름 [n02.e2e]: ", "ssh")
+    s.reply("이미 쓰는 이름입니다", "")
+    s.reply("   설명 (없으면 Enter): ", "원격 접속")
+    s.expect("정상입니다")
+    s.expect("n02.e2e 점검을 추가했습니다")
+    s.expect("바뀐 설정을 적용했습니다")
+    check("guided add-check", s.end() == 0, s.text)
+
+
+def update_stopped(folder):
+    """Ctrl-C while the new version, which never answers, is being tried."""
+    s = Screen("C", args=("update", folder))
+    s.reply("Update now? [y/N]: ", "y")
+    s.expect("==> starting the services", 120)
+    time.sleep(3)
+    s.interrupt()
+    s.expect("Please wait until everything is back")
+    s.interrupt()                   # an impatient person
+    s.expect("is back and running", 120)
+    check("update: Ctrl-C brings the version before back", s.end() == 1, s.text)
 
 
 try:

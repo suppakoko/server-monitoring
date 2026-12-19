@@ -1,0 +1,10 @@
+[Unit]
+Description=srvmon disk health reading every 6 hours
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=6h
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

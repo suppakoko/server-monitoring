@@ -6,6 +6,7 @@ const can = (n, a) => !!(n.power && n.power[a]);
 /* null = allowed; otherwise {text, tech}: why this action is locked for this server now. */
 function lockReason(n, a) {
   if (track.waiting(n.name) && !state.override.has(n.name)) return { text: L('방금 보낸 명령의 결과를 기다리는 중입니다', 'waiting for the result of the last command'), waiting: true };
+  if (readOnly()) return { text: outsideReason() };
   const p = powerOf(n);
   if (p === 'on' && a === 'on') return { text: L('이미 켜져 있습니다', 'it is already on') };
   if (p === 'off' && a !== 'on') return { text: L('이미 꺼져 있습니다', 'it is already off') };
@@ -74,7 +75,8 @@ function actionPanel(sel, hidden) {
       h('p', { class: 'say', role: 'status' }, h('b', null, names(sel)), L(` ${sel.length}대를 골랐습니다.`, ` (${sel.length} chosen)`), ' ', !single() && button(L('고르기 취소', 'Clear'), () => { state.selected.clear(); render(); }, 'link')),
       hidden.length > 0 && notice('warn', L(`지금 목록에 안 보이는 서버도 골라져 있습니다: ${hidden.map(label).join(', ')}`, `Servers not visible in the list are chosen too: ${hidden.map(label).join(', ')}`)),
       unknown.length > 0 && notice('warn', L(`${names(unknown)}: 지금 켜져 있는지 모릅니다. 먼저 전원 상태를 확인하세요.`, `${names(unknown)}: it is not known whether the power is on. Check the power state first.`)),
-      h('p', { class: 'actions' }, button(state.pwChecking ? L('확인하는 중…', 'Checking…') : t('a_status'), () => checkPower(sel), unknown.length ? 'primary' : null, { disabled: state.pwChecking })),
+      h('p', { class: 'actions' }, button(state.pwChecking ? L('확인하는 중…', 'Checking…') : t('a_status'), () => checkPower(sel), unknown.length ? 'primary' : null, { disabled: state.pwChecking || readOnly() }), maintButtons(sel)),
+      canAct() && knowsMaintenance() && sel.some((n) => !n.maintenance) && h('p', { class: 'muted small' }, L('일부러 끄는 것이라면 먼저 점검 중으로 표시하세요. 그동안 문제 알림을 보내지 않습니다.', 'If you switch it off on purpose, mark it as under maintenance first. No problem notifications are sent meanwhile.')),
       ['on', 'shutdown', 'reboot'].map(row),
       fold('forced', L('마지막 수단: 강제로 끄기', 'Last resort: forcing it off'), h('p', null, L('일반 종료나 재시작을 해 보고 충분히 기다렸는데도 안 될 때만 쓰세요.', 'Only after a normal shutdown or restart has failed and you have waited long enough.')), FORCED.map(row))]);
 }
@@ -120,12 +122,14 @@ function targetItem(n, info) {
 function powerDialog(action, sel) {
   const targets = sel.filter((n) => !lockReason(n, action)), left = sel.filter((n) => lockReason(n, action));
   const main = targets.find(isMain), forced = FORCED.includes(action), harm = action !== 'on';
-  const raid = harm ? targets.filter((n) => list(n.raid).some((r) => r.state !== 'ok')) : [], alive = forced ? targets.filter((n) => n.state === 'up') : [];
+  const badDisk = (n) => list(n.raid).some((r) => r.state === 'degraded') || list(n.disks).some((d) => d.health === 'failing');
+  const raid = harm ? targets.filter((n) => badDisk(n) || list(n.raid).some((r) => r.state !== 'ok')) : [], alive = forced ? targets.filter((n) => n.state === 'up') : [];
   const unsure = targets.filter((n) => powerOf(n) === 'unknown');
   let info = null;
   const checks = [], tick = (text) => { const c = h('input', { type: 'checkbox', onchange: () => check() }); checks.push(c); return h('label', { class: 'choice' }, c, h('span', null, text)); };
   const pw = h('input', { type: 'password', id: 'pw-again', autocomplete: 'current-password', oninput: () => check() });
   const typed = h('input', { id: 'pw-main', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', oninput: () => check() });
+  const code = h('input', { id: 'pw-otp', class: 'code-input', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 7 }), codeRow = h('div', { class: 'code-row', hidden: true }, h('label', { for: 'pw-otp' }, L('인증 앱의 숫자 6자리', '6-digit code of your authenticator app')), code);
   const msg = h('div', { role: 'alert' }), people = h('ul', { class: 'targets' });
   const yes = h('button', { type: 'submit', class: harm ? 'danger' : 'primary', disabled: true }, L(`${targets.length}대 ${t('a_' + action)}`, `${t('a_' + action)}: ${targets.length} ${targets.length === 1 ? 'server' : 'servers'}`));
   const no = button(t('cancel'), () => modal.close(), null, { 'data-first': true });
@@ -137,6 +141,7 @@ function powerDialog(action, sel) {
     if (yes.disabled) return;
     const body = { action, nodes: targets.map((n) => n.name), password: pw.value };
     if (main) body.confirm = typed.value;
+    if (code.value.trim()) body.otp = code.value.replace(/\s/g, '');
     lock(true);
     msg.replaceChildren(notice('info', L('명령을 보내는 중입니다. 창을 닫지 마세요…', 'Sending the command. Please keep this open…')));
     try {
@@ -147,7 +152,10 @@ function powerDialog(action, sel) {
       render(); poll();
     } catch (err) {
       if (!state.me) return;
-      lock(false); pw.value = ''; check();
+      lock(false); code.value = '';
+      if (err.code === 'otp_required') { codeRow.hidden = false; msg.replaceChildren(notice('info', errorText(err))); check(); code.focus(); return; }
+      if (err.code === 'bad_password' && !codeRow.hidden) { pw.value = ''; msg.replaceChildren(notice('bad', L('비밀번호나 6자리 숫자가 맞지 않습니다. 숫자는 한 번만 쓸 수 있으니 새 숫자를 입력하세요. 아무 명령도 실행하지 않았습니다.', 'Wrong password or code. Each code works once, so enter the next one. No command was run.'))); check(); pw.focus(); return; }
+      pw.value = ''; check();
       const lost = err.code === 'network' || err.code === 'timeout' || (err.status >= 500 && err.code !== 'auth_unavailable');
       if (lost) { for (const n of targets) { state.override.delete(n.name); track.start(n.name, action, false); } render(); }
       msg.replaceChildren(notice('bad', lost ? L('답을 받지 못했습니다. 명령이 이미 전달됐을 수 있으니 다시 누르지 말고, 이 창을 닫고 진행 상황을 지켜보세요.', 'No answer came back. The command may have been sent already, so do not press again; close this and watch the progress.') : errorText(err)));
@@ -159,14 +167,14 @@ function powerDialog(action, sel) {
     h('h2', null, (forced ? '⚠ ' : '') + L(`${names(targets)} — ${t('a_' + action)}`, `${t('a_' + action)} — ${names(targets)}`)),
     h('p', null, EXPLAIN[action]()),
     main && h('div', { class: 'stop' }, h('b', null, L('메인 서버가 들어 있습니다', 'This includes the main server')), h('p', null, action === 'reboot' ? L('다시 켜질 때까지 이 화면과 다른 서버 관리가 모두 멈춥니다.', 'This page and the control of all other servers stop until it is back.') : L('이 화면도 함께 꺼지고, 여기서는 다시 켤 수 없습니다. 누군가 서버 앞에 가서 직접 켜야 할 수 있습니다.', 'This page goes down with it and cannot switch it on again. Somebody may have to go to the server and press the power button.'))),
-    raid.length > 0 && h('div', { class: 'stop' }, h('b', null, L(`멈추세요: ${names(raid)}의 디스크에 문제가 있습니다`, `Stop: the disks of ${names(raid)} are not healthy`)), h('p', null, raid.some((n) => n.raid.some((r) => r.state === 'degraded')) ? L('지금 끄거나 재시작하면 다시 켜지지 않거나 자료를 잃을 수 있습니다. 먼저 자료를 복사하고 디스크를 교체하세요.', 'If you switch it off or restart it now, it may not come back, or data may be lost. Copy the data and replace the disk first.') : L('디스크를 복구하는 중입니다. 끝날 때까지 기다리는 것이 안전합니다.', 'A disk is being rebuilt. It is safer to wait until that is finished.')), tick(L('위험을 알고 있고, 자료를 따로 복사해 두었습니다.', 'I know the risk and have copied the data elsewhere.'))),
+    raid.length > 0 && h('div', { class: 'stop' }, h('b', null, L(`멈추세요: ${names(raid)}의 디스크에 문제가 있습니다`, `Stop: the disks of ${names(raid)} are not healthy`)), h('p', null, raid.some(badDisk) ? L('지금 끄거나 재시작하면 다시 켜지지 않거나 자료를 잃을 수 있습니다. 먼저 자료를 복사하고 디스크를 교체하세요.', 'If you switch it off or restart it now, it may not come back, or data may be lost. Copy the data and replace the disk first.') : L('디스크를 복구하는 중입니다. 끝날 때까지 기다리는 것이 안전합니다.', 'A disk is being rebuilt. It is safer to wait until that is finished.')), tick(L('위험을 알고 있고, 자료를 따로 복사해 두었습니다.', 'I know the risk and have copied the data elsewhere.'))),
     alive.length > 0 && h('div', { class: 'stop' }, h('b', null, L(`${names(alive)}: 정상으로 응답합니다. 강제로 끌 필요가 없습니다.`, `${names(alive)}: answering normally. There is no need to force anything.`)), h('p', { class: 'actions' }, button(action === 'off' ? L('일반 종료로 바꾸기', 'Use a normal shutdown instead') : L('일반 재시작으로 바꾸기', 'Use a normal restart instead'), () => powerDialog(action === 'off' ? 'shutdown' : 'reboot', alive), 'primary')), tick(L('그래도 강제로 해야 하는 이유가 있습니다.', 'I still have a reason to force it.'))),
     unsure.length > 0 && notice('warn', L(`${names(unsure)}: 지금 켜져 있는지 확인되지 않았습니다.`, `${names(unsure)}: it is not confirmed whether the power is on.`)),
     (action === 'reboot' || action === 'shutdown') && targets.some((n) => n.state !== 'up') && notice('warn', L(`${names(targets.filter((n) => n.state !== 'up'))}: 지금 응답이 없어 이 명령을 받지 못할 수 있습니다. 받지 못하면 다음에 할 일을 알려 드립니다.`, `${names(targets.filter((n) => n.state !== 'up'))}: not answering, so it may not receive this command. If so, you will be told what to do next.`)),
     h('h3', null, harm ? L('영향을 받는 서버와 사람', 'Servers and people affected') : L('켤 서버', 'Servers to switch on')), people,
     left.length > 0 && h('div', { class: 'left small' }, h('b', null, L(`제외되는 서버 ${left.length}대`, `Left out: ${left.length}`)), h('ul', null, left.map((n) => h('li', null, label(n) + ': ' + lockReason(n, action).text)))),
     main && [h('label', { for: 'pw-main' }, L('확인을 위해 메인 서버 이름을 그대로 입력하세요: ', 'To confirm, type the name of the main server: '), h('span', { class: 'mono' }, main.name)), typed],
-    h('label', { for: 'pw-again' }, L(`본인 확인: ${state.me.user} 계정의 비밀번호`, `Confirm it is you: password of ${state.me.user}`)), pw, msg,
+    h('label', { for: 'pw-again' }, L(`본인 확인: ${state.me.user} 계정의 비밀번호`, `Confirm it is you: password of ${state.me.user}`)), pw, codeRow, msg,
     h('div', { class: 'buttons' }, no, yes)));
   if (harm) affected(targets).then((x) => { info = x; draw(); check(); }); else { info = { jobs: null, procs: {} }; people.replaceChildren(...targets.map((n) => h('li', null, h('div', { class: 'target-head' }, h('b', null, label(n)), h('span', null, powerWord(n)))))); }
 }

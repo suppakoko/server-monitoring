@@ -6,7 +6,11 @@ import ssl
 import sys
 import time
 
-PORT = 8443
+try:
+    with open("/etc/srvmon/srvmon.conf") as _conf:
+        PORT = int([l.split("=")[1] for l in _conf if l.startswith("port")][0])
+except (OSError, IndexError):
+    PORT = 8443
 PW = {"alice": "Alice-pw 1", "bob": "Bob-pw 1", "carol": "Carol-pw 1", "dave": "Dave-pw 1", "erin": "Erin-pw 1",
       "root": "Root-pw 1"}
 MAIN = socket.gethostname().split(".")[0]
@@ -239,5 +243,6 @@ def phase_lockout():
     check("then even the right password is refused", Client().login("bob")[0] == 429)
 
 
-globals()["phase_" + sys.argv[1]]()
-sys.exit(3 if failed else 0)     # 1 is a crash
+if __name__ == "__main__":
+    globals()["phase_" + sys.argv[1]]()
+    sys.exit(3 if failed else 0)     # 1 is a crash

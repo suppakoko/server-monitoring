@@ -1,0 +1,39 @@
+# Health of the main node's disks. Reading it needs root, so this short program does it every few hours
+# and leaves a text file that the web service reads. Without smartctl (package smartmontools) the file
+# just says that nothing is known.
+[Unit]
+Description=srvmon disk health reading
+Documentation=file:///opt/srvmon/README.md
+
+[Service]
+Type=oneshot
+# The only implementation; sub nodes run the same script through sudo.
+# No RuntimeDirectory=: systemd before 235 would delete the folder as soon as this ends.
+ExecStart=/bin/sh -c 'set -e; umask 022; mkdir -p /run/srvmon-smart; /bin/sh /opt/srvmon/deploy/srvmon-node-action smart > /run/srvmon-smart/.new; mv -f /run/srvmon-smart/.new /run/srvmon-smart/smart.txt'
+TimeoutStartSec=300
+TimeoutStopSec=10
+# Being stopped in the middle (an update, a shutdown) is not a failure.
+SuccessExitStatus=SIGTERM
+Nice=10
+UMask=0022
+
+# SYS_RAWIO: SATA and SAS commands. SYS_ADMIN: NVMe.
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectSystem=strict
+ReadWritePaths=/run
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

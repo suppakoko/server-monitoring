@@ -119,7 +119,7 @@ alice@192.0.2.11's password:
 srvmon이 실제로 쓰는 방법으로 연결을 시험합니다 ...
 연결 성공: n01, Rocky Linux 9.9 (Blue Onyx)
 1분 안에 웹 화면에 n01 서버가 나타납니다.
-srvmon을 다시 시작했습니다. 열려 있던 웹 화면은 다시 로그인해야 합니다.
+바뀐 설정을 적용했습니다.
 ```
 
 - 이번에 묻는 비밀번호는 둘 다 **연결할 서버**의 것입니다. 첫 번째는 접속용, 두 번째(`[sudo]`)는 관리자 권한용이며 보통 같은 비밀번호입니다.
@@ -130,16 +130,16 @@ srvmon을 다시 시작했습니다. 열려 있던 웹 화면은 다시 로그�
 
 ## 3. 화면에서 확인
 
-1. 웹 화면에 다시 로그인합니다. 서버를 추가하면 srvmon이 다시 시작되어 로그인이 풀립니다.
+1. 열려 있던 웹 화면은 그대로 두면 됩니다. 다시 로그인할 필요가 없습니다.
 2. 1분 안에 새 서버가 목록에 나타납니다. 처음 몇 초 동안 수치가 `–`인 것은 정상입니다.
 
 메인 서버에서 모든 서버를 한꺼번에 점검할 수도 있습니다.
 
 ```sh
-sudo /usr/local/bin/srvmonctl check
+sudo /usr/local/bin/srvmonctl doctor
 ```
 
-맨 아래에 `Everything is ready.`가 나오면 모두 정상입니다. 이 점검 결과표는 영어로만 나옵니다. SSH 칸이 `OK`면 연결된 것입니다.
+서버마다 `연결됨` 또는 이유가 나오고, `문제` 아래의 `->` 뒤가 할 일입니다.
 
 ## 4. 잘 안 될 때
 
@@ -194,10 +194,10 @@ bmc_user = admin
 bmc_password = 전원장치비밀번호
 ```
 
-3. 다시 시작하고 점검합니다. IPMI를 쓰면 메인 서버에 `ipmitool`도 있어야 합니다.
+3. 적용하고 점검합니다. IPMI를 쓰면 메인 서버에 `ipmitool`도 있어야 합니다.
 
 ```sh
-sudo /usr/local/bin/srvmonctl restart
+sudo /usr/local/bin/srvmonctl reload
 sudo /usr/local/bin/srvmonctl check
 ```
 
@@ -221,7 +221,7 @@ ssh -t 192.0.2.11 sudo sh ./node-setup.sh
 ```sh
 sudo /usr/local/bin/srvmonctl add-node n01 192.0.2.11 --no-restart
 sudo /usr/local/bin/srvmonctl add-node n02 192.0.2.12 --no-restart
-sudo /usr/local/bin/srvmonctl restart
+sudo /usr/local/bin/srvmonctl reload
 ```
 
 각 서버의 지문을 확인하면 그 서버를 준비하는 명령 두 줄이 나옵니다. 모두 실행한 뒤 `check`로 한꺼번에 점검하세요. 다른 옵션은 [설치 설명서](INSTALL.ko.md#add-node-옵션)에 있습니다.

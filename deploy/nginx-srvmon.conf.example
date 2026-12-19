@@ -1,0 +1,72 @@
+# nginx in front of srvmon, for access from outside. Read docs/REMOTE_ACCESS.ko.md first.
+# Copy to /etc/nginx/conf.d/srvmon.conf, replace monitor.example.org and 192.0.2.10 (the srvmon machine),
+# then:  sudo nginx -t && sudo systemctl reload nginx
+#
+# In /etc/srvmon/srvmon.conf this belongs to it:
+#   [auth]   totp = external
+#   [proxy]  trusted = address nginx connects from (see step 3 of the guide)
+#            client_ip_header = X-Forwarded-For
+#            public_host = monitor.example.org
+
+# One address may try to log in, or send any other command, 10 times a minute; looking is not limited.
+map $request_method $srvmon_post { default ""; POST $binary_remote_addr; }
+limit_req_zone $srvmon_post zone=srvmon_post:1m rate=10r/m;
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name monitor.example.org;
+    # certbot puts its own rule above this one when it needs it.
+    location / { return 301 https://$host$request_uri; }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name monitor.example.org;
+
+    ssl_certificate     /etc/letsencrypt/live/monitor.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/monitor.example.org/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:srvmon:1m;
+    ssl_session_timeout 1h;
+
+    # Browsers then refuse plain http and certificate warnings for this name. Start with one day (86400);
+    # raise it to a year (31536000) once everything has worked for some time. It cannot be taken back quickly.
+    add_header Strict-Transport-Security "max-age=86400" always;
+
+    server_tokens off;
+    client_max_body_size 64k;
+    access_log /var/log/nginx/srvmon.access.log;
+
+    # Never for the outside, whatever srvmon itself would answer.
+    location = /metrics { return 404; }
+
+    location / {
+        limit_req zone=srvmon_post burst=10 nodelay;
+        limit_req_status 429;
+
+        proxy_pass https://192.0.2.10:8443;
+
+        # nginx checks that it really talks to your srvmon: copy /etc/srvmon/tls/cert.pem (the certificate,
+        # not the key) from the srvmon machine to this path. proxy_ssl_name = a name in that certificate.
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/nginx/srvmon-cert.pem;
+        proxy_ssl_name localhost;
+        proxy_ssl_protocols TLSv1.2 TLSv1.3;
+
+        # Set, not added to: what a visitor claims here is thrown away.
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP "";
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header Forwarded "";
+        proxy_set_header Authorization "";
+        proxy_set_header Connection "";
+        proxy_http_version 1.1;
+
+        # A power action on many servers may take a while.
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 120s;
+    }
+}

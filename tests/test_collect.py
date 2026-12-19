@@ -14,6 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from srvmon import collector, config, parser, remote  # noqa: E402
 
+REAL_RUN_ARGV = remote.run_argv
 SCRIPT = os.path.join(ROOT, "srvmon", "collect.sh")
 
 
@@ -189,6 +190,96 @@ unused devices: <none>"""
         cpu = {p["comm"]: p["cpu"] for p in m["processes"]}
         self.assertEqual(cpu, {"new": 20.0, "missed": None})
         self.assertEqual(m["user_cpu"], {"bob": 2.0})
+
+    def test_gpu_processes(self):
+        gpu = ("0, A, 5, 1, 9, 30, 12, GPU-aa\n1, B, 5, 1, 9, 30, 12, GPU-bb\napps ok\n"
+               "app GPU-aa, 1, 100\napp GPU-aa, 77, [N/A]\napp GPU-aa, 1, 5\napp GPU-zz, 1, 5\napp junk")
+        gpus = parser.parse(sample(gpu=gpu))["gpus"]
+        self.assertEqual(gpus[0]["procs"], [{"pid": 1, "user": "root", "mem": 100 << 20},
+                                            {"pid": 77, "user": None, "mem": None}])
+        self.assertEqual((gpus[0]["name"], gpus[0]["power"], gpus[1]["procs"]), ("A", 12.0, []))
+        self.assertIsNone(parser.parse(sample(gpu=gpu.replace("apps ok", "")))["gpus"][0]["procs"])
+
+    def test_gpu_hold_time(self):
+        proc = "\n".join("%d 5 %s 10 1 2 S x" % x for x in ((5, "amy"), (6, "bob"), (7, "eve")))
+        row = "0, A, 0, 1, 9, 30, 12, GPU-aa\n1, A, 0, 1, 9, 30, 12, GPU-bb\napps ok\n"
+        a = sample(gpu=row + "app GPU-aa, 5, 300\napp GPU-aa, 6, 100\napp GPU-bb, 5, 10", proc=proc)
+        b = later(gpu=row + "app GPU-aa, 5, 300\napp GPU-aa, 6, 100\napp GPU-aa, 7, 400\napp GPU-bb, 5, 10", proc=proc)
+        self.assertEqual(derive(a, b)["user_gpu"], {"amy": 17.5, "bob": 2.5})       # eve came during the interval
+        self.assertEqual(derive(None, b)["user_gpu"], {})
+        unknown = b.replace("5, 300", "5, [N/A]")
+        self.assertEqual(derive(a, unknown)["user_gpu"], {"amy": 15.0, "bob": 5.0})
+        other = b.replace("5 5 amy 10", "5 5 zoe 999")                              # same PID, new process
+        self.assertEqual(derive(a, other)["user_gpu"], {"bob": 10.0})
+
+    def test_smart(self):
+        disks = {d["name"]: d for d in parser.parse_smart(SMART)}
+        self.assertEqual(disks["sda"], {"name": "sda", "model": "Example SSD 1", "health": "ok", "temp": 35,
+                                        "wear_pct": 4, "hours": 20011})
+        self.assertEqual((disks["sdb"]["health"], disks["sdb"]["temp"]), ("warn", 41))
+        self.assertEqual(disks["sdc"]["health"], "failing")
+        self.assertEqual(disks["nvme0n1"], {"name": "nvme0n1", "model": "Example NVMe", "health": "ok", "temp": 38,
+                                            "wear_pct": 3, "hours": 1234})
+        self.assertEqual(disks["nvme1n1"]["health"], "failing")
+        self.assertEqual(disks["sdd"], {"name": "sdd", "model": "SAS-DISK", "health": "ok", "temp": 30,
+                                        "wear_pct": None, "hours": 4321})
+        self.assertEqual(disks["sde"]["health"], "unknown")
+        self.assertEqual({v for k, v in disks["sr0"].items() if k != "name"}, {None, "unknown"})
+        for text in ("", "@@end\n", "hello", SMART.replace("@@end", "")):
+            self.assertIsNone(parser.parse_smart(text))
+
+    def test_hostile_smart(self):
+        start = time.process_time()
+        for line in ("Temperature: " + "9" * 400, "9 " * 2000000, "x:" * 1000000, "\n" * 3000000,
+                     "1 Power_On_Hours 0x1 1 1 1 a b - " + "9" * 300):
+            json.dumps(parser.parse_smart("@@disk sda\nDevice Model: \x1b[31m%s\n%s\n@@end\n" % ("m" * 400, line)))
+        many = parser.parse_smart("".join("@@disk d%d\nProduct: x\n" % i for i in range(5000)) + "@@end\n")
+        self.assertEqual(len(many), parser.MAX_DISKS)
+        self.assertLess(time.process_time() - start, 3)
+
+
+SMART = """@@disk sda
+Device Model:     Example SSD 1
+SMART overall-health self-assessment test result: PASSED
+ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE
+  5 Reallocated_Sector_Ct   0x0033   100   100   010    Pre-fail  Always       -       0
+  9 Power_On_Hours          0x0032   095   095   000    Old_age   Always       -       20011h+12m+3s
+177 Wear_Leveling_Count     0x0013   096   096   000    Pre-fail  Always       -       70
+194 Temperature_Celsius     0x0022   065   050   000    Old_age   Always       -       35 (Min/Max 20/50)
+@@disk sdb
+Device Model:     Example HDD
+SMART overall-health self-assessment test result: PASSED
+190 Airflow_Temperature_Cel 0x0022   059   050   045    Old_age   Always       -       41
+197 Current_Pending_Sector  0x0012   100   100   000    Old_age   Always       -       8
+@@disk sdc
+Device Model:     Example HDD
+SMART overall-health self-assessment test result: FAILED!
+@@disk nvme0n1
+Model Number:                       Example NVMe
+SMART overall-health self-assessment test result: PASSED
+Critical Warning:                   0x00
+Temperature:                        38 Celsius
+Percentage Used:                    3%
+Power On Hours:                     1,234
+Media and Data Integrity Errors:    0
+@@disk nvme1n1
+Model Number:                       Example NVMe
+SMART overall-health self-assessment test result: PASSED
+Critical Warning:                   0x04
+@@disk sdd
+Vendor:               EXAMPLE
+Product:              SAS-DISK
+SMART Health Status: OK
+Current Drive Temperature:     30 C
+Accumulated power on time, hours:minutes 4321:15
+Elements in grown defect list: 0
+@@disk sde
+Device Model:     Example HDD
+Device is in STANDBY mode, exit(2)
+@@disk sr0
+Unknown USB bridge
+@@end
+"""
 
 
 class HostileNodeTest(unittest.TestCase):
@@ -447,6 +538,12 @@ class FakeHistory(object):
     def add(self, t, name, metrics):
         self.rows.append((name, metrics is not None))
 
+    def add_fs(self, t, name, filesystems):
+        return False
+
+    def forecasts(self, name, now=None):
+        return {}
+
 
 class CollectorTest(unittest.TestCase):
     """Nodes are faked by replacing remote.run / remote.run_argv."""
@@ -458,10 +555,14 @@ class CollectorTest(unittest.TestCase):
             setattr(cfg, k, v)
         cfg.nodes = [config.Node("main1", role="main")] + [config.Node(n) for n in sorted(behaviours)]
         self.calls, self.active, self.overlap = [], set(), []
+        self.smart_calls, self.smart_answer = [], (90, "", "")
         lock = threading.Lock()
         started = time.monotonic()
 
-        def run(cfg_, node, cmd, input=None, timeout=15):
+        def run(cfg_, node, cmd, input=None, timeout=15, cancel=None):
+            if cmd == collector.SMART_COMMAND:
+                self.smart_calls.append(node.name)
+                return self.smart_answer
             with lock:
                 if node.name in self.active:
                     self.overlap.append(node.name)
@@ -617,7 +718,7 @@ class CollectorTest(unittest.TestCase):
         c = self.make({"n01": lambda: (0, big, "")})
         c.start()
         self.wait(lambda: c.snapshot()[1]["state"] == "up")
-        self.assertEqual(c.snapshot()[1]["alerts"], [{"level": "warn", "text": "Process list cut: 1 of 70000 shown"}])
+        self.assertEqual(c.snapshot()[1]["alerts"], [{"level": "warn", "key": "procs_cut", "text": "Process list cut: 1 of 70000 shown"}])
 
     def test_alert_thresholds(self):
         c = self.make({})
@@ -630,6 +731,234 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(found, [("crit", "Disk /b 96% full"), ("warn", "CPU use 99%"), ("warn", "Temperature 85 C"),
                                  ("warn", "Disk /a%d 85% full"), ("warn", "RAID md0 is rebuilding")])
 
+    def test_alert_keys_and_limits_of_one_node(self):
+        c = self.make({})
+        node = dict(c.snapshot()[0], cpu={"pct": 80.0}, fs=[
+            {"mount": "/a", "pct": 70.0, "full_in_days": 3.4}, {"mount": "/b", "pct": 50.0, "full_in_days": 30}],
+            disks=[{"name": "sda", "health": "failing"}, {"name": "sdb", "health": "warn"}, {"name": "sdc", "health": "ok"}])
+        conf = config.Node("x")
+        conf.warn_cpu, conf.warn_disk, conf.crit_disk = 75, 50, 60
+        self.assertEqual([(a["level"], a["key"]) for a in collector.alerts(c.cfg, node, conf)],
+                         [("crit", "disk:/a"), ("crit", "smart:sda"), ("warn", "cpu"), ("warn", "disk_forecast:/a"),
+                          ("warn", "disk:/b"), ("warn", "smart:sdb")])
+        self.assertEqual(len(collector.alerts(c.cfg, node, config.Node("y"))), 3)
+
+    def test_rounds_drive_events(self):
+        rounds = []
+
+        class FakeEvents(object):
+            def update(self, nodes, checks, now):
+                rounds.append(([n["name"] for n in nodes], checks, time.monotonic()))
+                if len(rounds) == 2:
+                    raise RuntimeError("boom")
+
+            def maintenance(self):
+                return {"n01": {"until": 1, "user": "amy", "reason": "x"}}
+
+        def slow():
+            time.sleep(1.5)
+            return 124, "", "timed out"
+        c = self.make({"n01": self.ok, "n02": slow})
+        checks_ = mock.Mock()
+        checks_.snapshot.return_value = ["c"]
+        c.attach(FakeEvents(), checks_)
+        self.assertIsNone(c.last_round())
+        with mock.patch.object(collector, "_log"):
+            c.start()
+            self.wait(lambda: len(rounds) >= 5, 3)      # does not wait for n02, and survives the error
+        self.assertEqual(rounds[0][:2], (["main1", "n01", "n02"], ["c"]))
+        self.assertGreater(rounds[4][2] - rounds[0][2], 0.5)
+        self.assertLess(abs(time.time() - c.last_round()), 0.6)
+        self.assertEqual([n["maintenance"] and n["maintenance"]["user"] for n in c.snapshot()], [None, "amy", None])
+
+    def test_no_round_without_polls(self):
+        c = self.make({"n01": self.ok})
+        with mock.patch.object(c, "_sample", lambda node: time.sleep(1) or (None, "x")):
+            c.start()
+            time.sleep(0.7)
+            self.assertIsNone(c.last_round())
+
+    def test_reload(self):
+        c = self.make({"n01": self.ok, "n02": self.ok, "n03": self.ok})
+        c.start()
+        self.wait(lambda: all(n["state"] == "up" for n in c.snapshot()))
+        new = config.Config()
+        new.interval, new.workers, new.retention_days = 0.2, 3, 7
+        kept, moved = config.Node("n01", label="new label"), config.Node("n02", address="192.0.2.9")
+        kept.warn_mem = 10
+        new.nodes = [config.Node("main1", role="main"), kept, moved, config.Node("n04")]
+        self.calls[:] = []
+        good, real = self.ok, remote.run
+        with mock.patch.object(remote, "run", lambda cfg, node, *a, **k: good() if node.name == "n04" else real(cfg, node, *a, **k)):
+            c.reload(new)
+            nodes = c.snapshot()
+            self.assertEqual([(n["name"], n["state"]) for n in nodes],
+                             [("main1", "up"), ("n01", "up"), ("n02", "unknown"), ("n04", "unknown")])
+            self.assertEqual((nodes[1]["label"], nodes[1]["alerts"][0]["key"]), ("new label", "mem"))
+            self.assertFalse(c.refresh("n03"))
+            self.wait(lambda: all(n["state"] == "up" for n in c.snapshot()))
+            self.history.rows[:] = []
+            time.sleep(0.5)
+        self.assertNotIn("n03", [n for n, _ in self.history.rows])
+        self.assertEqual(self.history.retention, 7 * 86400)
+
+    def test_smart_of_sub_nodes(self):
+        c = self.make({"n01": self.ok})
+        c.start()
+        self.wait(lambda: self.smart_calls)
+        time.sleep(0.6)
+        self.assertEqual(self.smart_calls, ["n01"])                 # an old node is not asked again soon
+        self.assertIsNone(c.snapshot()[1]["disks"])
+        self.assertGreater(c._states["n01"].smart_due - time.monotonic(), 6 * 86400)
+        self.smart_answer = (0, SMART, "")
+        c._states["n01"].smart_due = 0
+        self.wait(lambda: c.snapshot()[1]["disks"])
+        self.assertIn("smart:sdc", [a["key"] for a in c.snapshot()[1]["alerts"]])
+        self.smart_answer = (0, "@@disk sdc\nDevice is in STANDBY mode\nDevice Model: Example HDD\n@@end\n", "")
+        c._states["n01"].smart_due = 0
+        self.wait(lambda: len(c.snapshot()[1]["disks"]) == 1)
+        self.assertEqual(c.snapshot()[1]["disks"][0]["health"], "failing")      # asleep is not healthy
+        for text in (SMART.replace("FAILED!", "PASSED"), "@@disk sdc\n@@disk sda\nTemperature: 30 C\n@@end\n"):
+            self.smart_answer = (0, text, "")                       # healthy, then no answer
+            before = c._states["n01"].disks_time
+            c._states["n01"].smart_due = 0
+            self.wait(lambda: c._states["n01"].disks_time != before)
+        health = lambda: [d["health"] for d in c.snapshot()[1]["disks"] if d["name"] == "sdc"]
+        self.assertEqual(health(), ["ok"])
+        c._states["n01"].disk_times["sdc"] -= 25 * 3600             # good news expires
+        before = c._states["n01"].disks_time
+        c._states["n01"].smart_due = 0
+        self.wait(lambda: c._states["n01"].disks_time != before)
+        self.assertEqual(health(), ["unknown"])
+        c._states["n01"].disks_time -= 25 * 3600
+        self.assertIsNone(c.snapshot()[1]["disks"])
+
+    def test_disks_not_reached_in_time_are_not_gone(self):
+        self.assertFalse(parser.parse_smart(SMART).cut)
+        cut = parser.parse_smart("@@disk sda\nDevice Model: x\n@@cut\n@@end\n")
+        self.assertEqual(([d["name"] for d in cut], cut.cut), (["sda"], True))
+        self.assertFalse(parser.parse_smart("@@disk sda\nDevice Model: x\n @@cut\n@@end\n").cut)    # smartctl's own text
+        self.assertIsNone(parser.parse_smart("@@cut\n@@end\n"))
+        many = parser.parse_smart("".join("@@disk d%d\nProduct: x\n" % i for i in range(200)) + "@@end\n")
+        self.assertTrue(many.cut)
+        c = self.make({"n01": self.ok})
+        self.smart_answer = (0, SMART, "")
+        c.start()
+        self.wait(lambda: c.snapshot()[1]["disks"])
+        self.assertIs(c.snapshot()[1]["disks_cut"], False)
+        before = {d["name"]: d["health"] for d in c.snapshot()[1]["disks"]}
+        self.assertEqual(before["sdc"], "failing")
+        for _ in range(2):
+            self.smart_answer = (0, "@@disk sda\nDevice Model: Example SSD 1\nSMART overall-health self-assessment test"
+                                    " result: PASSED\n@@cut\n@@end\n", "")
+            stamp = c._states["n01"].disks_time
+            c._states["n01"].smart_due = 0
+            self.wait(lambda: c._states["n01"].disks_time != stamp)
+            n = c.snapshot()[1]
+            self.assertEqual(({d["name"]: d["health"] for d in n["disks"]}, n["disks_cut"]), (before, True))
+            self.assertIn("smart:sdc", [a["key"] for a in n["alerts"]])
+        self.smart_answer = (0, self.smart_answer[1].replace("@@cut\n", ""), "")      # complete, and it is not there
+        c._states["n01"].smart_due = 0
+        self.wait(lambda: len(c.snapshot()[1]["disks"]) == 1)
+        self.assertIs(c.snapshot()[1]["disks_cut"], False)
+
+    def test_smart_failures_are_retried_within_the_hour(self):
+        c = self.make({"n01": self.ok})
+        for answer, wait in (((1, "", "sudo: unable to resolve host n01"), 3600), ((137, "", ""), 3600), ((255, "", "x"), 3600),
+                             ((124, "", "timed out"), 3600), ((0, "@@disk sda\nDevice Model: x\n", ""), 3600),
+                             ((2, "", "srvmon: unknown action"), 3600), ((90, "", ""), 7 * 86400),
+                             ((1, "", "sudo: a password is required"), 7 * 86400),
+                             ((1, "", "Sorry, user x is not allowed to execute y as root on n01."), 7 * 86400)):
+            self.smart_answer = answer
+            self.assertEqual(c._smart_remote(c.cfg.nodes[1]), (None, wait), answer)
+
+    def test_stop_ends_long_commands_at_once(self):
+        c = self.make({"n01": self.ok})
+        started = threading.Event()
+        pids = []
+
+        def run(cfg_, node, cmd, input=None, timeout=15, cancel=None):
+            started.set()
+            return REAL_RUN_ARGV(["sh", "-c", "echo $$ > %s; sleep 60 & wait" % path], timeout=180, cancel=cancel)
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        path = os.path.join(folder, "pid")
+        with mock.patch.object(remote, "run", run):
+            c.start()
+            self.assertTrue(started.wait(3))
+            self.wait(lambda: os.path.exists(path) and os.path.getsize(path))
+            with open(path) as f:
+                pid = int(f.read())
+            rows = len(self.history.rows)
+            t = time.monotonic()
+            c.stop()
+        self.assertLess(time.monotonic() - t, 2)
+        self.assertRaises(OSError, os.kill, pid, 0)
+        self.assertNotIn(("n01", False), self.history.rows[rows:])      # cut off is not failed
+
+    def test_stop_does_not_wait_for_what_cannot_be_ended(self):
+        c = self.make({"n01": lambda: time.sleep(30) or self.ok()})
+        with mock.patch.object(collector, "STOP_SECONDS", 0.5):
+            c.start()
+            time.sleep(0.2)
+            t = time.monotonic()
+            c.stop()
+        self.assertLess(time.monotonic() - t, 1.5)
+
+    def test_task_never_waits_behind_a_stuck_one(self):
+        for _ in range(300):
+            stuck, ran = threading.Event(), threading.Event()
+            w = remote.Workers(2)
+            w.submit(stuck.wait, 20)
+            w.submit(ran.set)
+            ok = ran.wait(5)
+            stuck.set()
+            w.close()
+            self.assertTrue(ok and w.join(time.monotonic() + 5))
+
+    def test_process_can_exit_with_a_stuck_worker(self):
+        code = ("import sys, time; sys.path.insert(0, %r); from srvmon import remote; w = remote.Workers(2);"
+                " w.submit(time.sleep, 30); w.submit(print, 'x'); time.sleep(0.3); w.close(); print(w.join(time.monotonic()))" % ROOT)
+        t = time.monotonic()
+        self.assertEqual(subprocess.check_output([sys.executable, "-c", code]), b"x\nFalse\n")
+        self.assertLess(time.monotonic() - t, 5)
+
+    def test_smart_command_spares_old_nodes(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        action, sudo = os.path.join(tmp, "action"), os.path.join(tmp, "sudo")
+        with open(sudo, "w") as f:
+            f.write("#!/bin/sh\necho called \"$@\"\n")
+        os.chmod(sudo, 0o755)
+        command = collector.SMART_COMMAND.replace("/usr/local/sbin/srvmon-node-action", action)
+        env = dict(os.environ, PATH=tmp + ":" + os.environ["PATH"])
+        run = lambda: remote.run_argv(["sh", "-c", command], env=env)
+        self.assertEqual(run()[:2], (90, ""))
+        with open(action, "w") as f:
+            f.write("# no smart here\ncase $1 in\n    kill)\n")
+        self.assertEqual(run()[:2], (90, ""))
+        shutil.copy(os.path.join(ROOT, "deploy", "srvmon-node-action"), action)
+        self.assertEqual(run()[:2], (0, "called -n %s smart\n" % action))
+
+    def test_smart_of_the_main_node(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, "smart.txt")
+        state = collector._NodeState(config.Node("m", role="main"))
+        read = lambda: collector.Collector._smart_local(state)[0]
+        with mock.patch.object(collector, "SMART_FILE", path):
+            self.assertIsNone(read())
+            with open(path, "w") as f:
+                f.write(SMART)
+            self.assertEqual(len(read()), 8)
+            self.assertIsNone(read())                               # unchanged: not parsed again
+            old = time.time() - 2 * 86400
+            os.utime(path, (old, old))
+            self.assertIsNone(read())
+            os.unlink(path)
+            os.mkfifo(path)
+            self.assertIsNone(read())                               # does not hang
+
     def test_bmc_status_of_a_silent_node(self):
         c = self.make({"n01": lambda: (255, "", "No route to host")})
         c.cfg.nodes[1].bmc_address = "192.0.2.111"
@@ -639,6 +968,18 @@ class CollectorTest(unittest.TestCase):
             self.wait(lambda: c.snapshot()[1]["power"]["status"] == "off")
             time.sleep(0.5)
             self.assertEqual(status.call_count, 1)
+
+
+class SmartNamesTwice(unittest.TestCase):
+    ROWS = ("@@disk sda\nSMART overall-health self-assessment test result: PASSED\n"
+            "194 Temperature_Celsius     0x0002   069   069   000    Old_age   Always       -       28 (Min/Max 20/36)\n"
+            "231 Temperature_Celsius     0x0032   100   100   000    Old_age   Always       %s       0\n@@end\n")
+
+    def test_first_value_wins(self):
+        self.assertEqual([(d["temp"], d["health"]) for d in parser.parse_smart(self.ROWS % "-")], [(28, "ok")])
+
+    def test_failure_in_the_second_row_counts(self):
+        self.assertEqual(parser.parse_smart(self.ROWS % "FAILING_NOW")[0]["health"], "failing")
 
 
 class SystemAccounts(unittest.TestCase):

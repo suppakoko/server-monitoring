@@ -54,6 +54,12 @@ class HelperCase(unittest.TestCase):
     def ask(self, **req):
         return auth.helper_request(self.cfg, req, timeout=10)
 
+    def try_to_ask(self, **req):
+        try:
+            self.ask(**req)
+        except auth.HelperError:
+            pass
+
     def raw(self, data):
         s = socket.socket(socket.AF_UNIX)
         s.settimeout(10)
@@ -109,7 +115,7 @@ class HelperCase(unittest.TestCase):
     def test_known_users_have_their_own_lane(self):
         """Strangers fill their lane with slow refusals; known users and kill/ping do not wait."""
         self.helper.deny_seconds = 3
-        flood = [threading.Thread(target=self.ask, kwargs={"op": "auth", "user": "boss", "password": "bad"})
+        flood = [threading.Thread(target=self.try_to_ask, kwargs={"op": "auth", "user": "boss", "password": "bad"})
                  for _ in range(40)]
         for t in flood:
             t.start()
@@ -123,7 +129,7 @@ class HelperCase(unittest.TestCase):
 
     def test_guess_rate_is_bounded_even_with_a_lying_web_process(self):
         self.helper.deny_seconds = 0.5
-        self.helper.lanes = {"stranger": helper.Lane(2, 50), "known": helper.Lane(1, 50)}
+        self.helper.lanes = {(False, False): helper.Lane(2, 50), (False, True): helper.Lane(1, 50)}
         t0 = time.time()
         threads = [threading.Thread(target=self.ask, kwargs={"op": "auth", "user": "u%d" % i, "password": "bad",
                                                              "known": i % 3 == 0}) for i in range(12)]
@@ -136,6 +142,25 @@ class HelperCase(unittest.TestCase):
         self.helper.deny_seconds = 0
         errors = [self.ask(op="auth", user="ann", password="bad", known=True)["error"] for _ in range(4)]
         self.assertEqual(errors, ["denied"] * 3 + ["throttled"])
+
+    def test_outside_flood_does_not_touch_inside(self):
+        """Not the slots, and not the budget of the account under attack."""
+        self.helper.deny_seconds = 3
+        self.helper.user_budget = helper.Budget(3, 600)
+        flood = [threading.Thread(target=self.try_to_ask, kwargs={"op": "auth", "user": "boss", "password": "bad", "external": True,
+                                                           "known": i % 2 == 0}) for i in range(40)]
+        for t in flood:
+            t.start()
+        time.sleep(0.5)
+        t0 = time.time()
+        self.assertTrue(self.ask(op="auth", user="boss", password="good-boss")["ok"])
+        self.assertLess(time.time() - t0, 1)
+        for t in flood:
+            t.join()
+        self.assertTrue(self.ask(op="auth", user="boss", password="good-boss")["ok"])
+
+    def test_all_lanes_leave_room_for_other_requests(self):
+        self.assertLessEqual(sum(a + b for a, b in helper.LANES.values()), helper.MAX_CONNECTIONS - 8)
 
     def test_outage_does_not_use_up_the_budget(self):
         self.helper.user_budget = helper.Budget(2, 600)
@@ -281,6 +306,55 @@ class ThrottleCase(unittest.TestCase):
         self.assertEqual(self.t.begin("v", "192.0.2.1"), 0)
         self.assertGreater(self.t.begin("w", "192.0.2.1"), 0)
 
+    def test_outside_attack_does_not_block_inside(self):
+        for i in range(60):
+            self.t.begin("alice", "203.0.113.%d" % i, external=True)
+        self.assertGreater(self.t.begin("alice", "203.0.113.200", external=True), 0)
+        self.assertEqual(self.t.begin("alice", "192.0.2.1"), 0)
+        for i in range(6):                              # not even if the address is the same on both sides
+            self.t.begin("bob", "192.0.2.2", external=True)
+        self.assertEqual(self.t.begin("bob", "192.0.2.2"), 0)
+
+    def test_many_networks_of_one_ipv6_customer(self):
+        waits = [self.t.begin("u%d" % i, "2001:db8:1:%x::1" % i) for i in range(81)]
+        self.assertEqual((waits[:80], waits[80] > 0), ([0] * 80, True))
+        self.assertEqual(self.t.begin("x", "2001:db8:2::1"), 0)
+
+    def test_logins_in_two_steps_are_no_failures(self):
+        for i in range(50):
+            user = "u%d" % i
+            self.assertEqual((self.t.begin(user, "192.0.2.1"), self.t.begin(user, "192.0.2.1")), (0, 0), user)
+            self.t.success(user, "192.0.2.1")
+        self.assertEqual(self.t._fail, {})
+        self.t.begin("bad", "192.0.2.1")
+        self.t.begin("me", "192.0.2.1")
+        self.t.success("me", "192.0.2.1")
+        self.assertEqual(len(self.t._fail[("ip", False, "192.0.2.1")]), 1)      # others' failures stay
+
+    def test_known_addresses_survive_a_restart(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        path = os.path.join(folder, "known")
+        auth.Throttle(5, 10, path=path).success("boss", "198.51.100.9", external=True)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        t = auth.Throttle(5, 10, path=path)
+        for i in range(60):
+            t.begin("boss", "203.0.113.%d" % i, external=True)
+        self.assertEqual(t.begin("boss", "198.51.100.9", external=True), 0)
+        self.assertFalse(t.known("boss", "198.51.100.9"))                       # inside is another matter
+        with mock.patch.object(auth, "MAX_KNOWN", 10):
+            for i in range(30):
+                t.success("u%d" % i, "192.0.2.1")
+            self.assertLessEqual(len(auth.Throttle(5, 10, path=path)._known), 10)
+        for text in ("", "{}", "[1]", '[[true,"a"]]', "\x00", '[[true,"a","b",null]]'):
+            with open(path, "w") as f:
+                f.write(text)
+            self.assertFalse(auth.Throttle(5, 10, path=path).known("a", "b", True))
+        with open(path, "w") as f:
+            json.dump([[True, "boss", "198.51.100.9", time.time() - 200 * 86400]], f)
+        self.assertEqual(len(auth.Throttle(5, 10, path=path)._known), 0)
+        auth.Throttle(5, 10, path=folder + "/no/such/place").success("a", "192.0.2.1")      # no error
+
     def test_cancel(self):
         for _ in range(20):
             self.assertEqual(self.t.begin("ann", "192.0.2.1"), 0)
@@ -303,6 +377,68 @@ class ThrottleCase(unittest.TestCase):
         for i in range(500):
             b.take(str(i))
         self.assertLessEqual(len(b._keys), 50)
+
+
+class PasswordWarningCase(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        self.path = os.path.join(folder, "w.json")
+        self.day = 20000
+        self.now = 20000 * 86400 + 40000.0
+        clock = mock.patch.object(auth.time, "time", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.w = self.make()
+
+    def make(self):
+        return auth.PasswordWarnings(self.path, lambda user: self.day)
+
+    def test_until_the_password_is_changed(self):
+        self.day = 19000
+        self.assertIsNone(self.w.get("ann"))
+        self.w.add("ann", 19000)
+        self.assertEqual(self.w.get("ann"), int(self.now))
+        self.day = 20000                                    # changed a moment later on the day of the finding
+        self.assertIsNone(self.w.get("ann"))
+        self.day = 19000
+        self.assertIsNone(self.make().get("ann"))           # and it stays over
+
+    def test_same_day_change_before_the_finding_does_not_count(self):
+        self.w.add("ann", 20000)                            # changed this morning, found this afternoon
+        self.assertIsNotNone(self.w.get("ann"))
+        self.day = 20001
+        self.assertIsNone(self.w.get("ann"))
+
+    def test_expired_by_chage_is_not_a_change(self):
+        self.w.add("ann", 19000)
+        for self.day in (0, 18000, None):                   # "must change at next login", clock mistakes, helper down
+            self.assertIsNotNone(self.w.get("ann"))
+
+    def test_thirty_days_restart_and_latest(self):
+        first = self.now
+        self.assertTrue(self.w.add("ldap", None))
+        self.now += 3600
+        self.assertFalse(self.w.add("ldap", None))          # no second message today ...
+        self.assertEqual(self.w.get("ldap"), int(first + 3600))     # ... but the latest finding counts
+        self.w = self.make()
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        self.assertFalse(self.w.add("ldap", None))
+        self.now += 30 * 86400 - 1
+        self.assertIsNotNone(self.w.get("ldap"))
+        self.now += 1
+        self.assertIsNone(self.w.get("ldap"))
+
+    def test_bounded_and_tolerant(self):
+        with mock.patch.object(auth.PasswordWarnings, "MOST", 5):
+            for i in range(20):
+                self.now += 1
+                self.w.add("u%d" % i, None)
+            self.assertEqual(sorted(self.w._items), ["u15", "u16", "u17", "u18", "u19"])
+        for text in ("", "[]", '{"a": 1}', '{"a": [1]}', '{"a": ["x", 1, 2]}'):
+            with open(self.path, "w") as f:
+                f.write(text)
+            self.assertIsNone(self.make().get("a"))
 
 
 class SessionCase(unittest.TestCase):

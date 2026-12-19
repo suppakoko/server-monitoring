@@ -4,14 +4,14 @@ FROM ${BASE}
 RUN set -e; \
     if command -v dnf >/dev/null; then \
         dnf -y -q install systemd python3 openssl openssh-server openssh-clients sudo gawk \
-            procps-ng iproute hostname util-linux passwd shadow-utils findutils diffutils; \
+            procps-ng iproute hostname util-linux passwd shadow-utils findutils diffutils iputils; \
         dnf clean all; \
         [ -x /usr/bin/python3 ]; \
     else \
         export DEBIAN_FRONTEND=noninteractive; \
         apt-get update -q; \
         apt-get install -y -q --no-install-recommends systemd systemd-sysv dbus python3 openssl \
-            openssh-server openssh-client sudo gawk procps iproute2 hostname util-linux passwd; \
+            openssh-server openssh-client sudo gawk procps iproute2 iputils-ping hostname util-linux passwd; \
         rm -rf /var/lib/apt/lists/*; \
     fi; \
     mkdir -p /run/sshd; \

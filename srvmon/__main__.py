@@ -3,6 +3,7 @@ import argparse
 import grp
 import os
 import pwd
+import shutil
 import ssl
 import stat
 import sys
@@ -29,9 +30,9 @@ def _mode(path):
 def _check_root_only_files(cfg, rep):
     """Done before privileges are dropped: the service user may not be able to see these."""
     mode = _mode(cfg.path)
-    secret = any(n.bmc_password for n in cfg.nodes)
+    secret = bool(cfg.secrets)
     if mode & 0o004 and secret:
-        rep.line("FAIL", "config file", "readable by everyone but holds BMC passwords: chmod 640 %s" % cfg.path)
+        rep.line("FAIL", "config file", "readable by everyone but holds passwords or tokens: chmod 640 %s" % cfg.path)
     elif mode & 0o022:
         rep.line("FAIL", "config file", "writable by group or others: chmod 640 %s" % cfg.path)
     else:
@@ -41,6 +42,28 @@ def _check_root_only_files(cfg, rep):
         rep.line("OK", "PAM", pam)
     else:
         rep.line("FAIL", "PAM", "%s is missing: every sign-in will be refused" % pam)
+    if os.geteuid() == 0:
+        _check_totp_files(cfg, rep)
+
+
+def _check_totp_files(cfg, rep):
+    from . import totp
+    if cfg.totp == "off":
+        return
+    users = []
+    for name in sorted(os.listdir(cfg.totp_dir)) if os.path.isdir(cfg.totp_dir) else []:
+        if name.startswith("."):
+            continue
+        try:
+            totp.code_at(totp.load_secret(cfg.totp_dir, name) or "", 0)
+            users.append(name)
+        except totp.TotpError as e:
+            rep.line("FAIL", "one-time codes", "the secret of %s cannot be used: %s" % (name, e))
+    if users:
+        rep.line("OK", "one-time codes", "set up for: %s" % ", ".join(users))
+    else:
+        rep.line("FAIL", "one-time codes", "totp = %s, but nobody has a secret yet, so nobody can sign in%s: "
+                 "srvmonctl totp" % (cfg.totp, " from outside" if cfg.totp == "external" else ""))
 
 
 def _check_groups(cfg, rep):
@@ -119,6 +142,65 @@ def _check_data(cfg, rep):
         rep.line("OK", "SSH key", key)
 
 
+def _check_outside(cfg, rep):
+    """Reverse proxy and second step. The worst mistakes here are invisible on the page."""
+    if not cfg.proxy_trusted:
+        if cfg.totp == "external":
+            rep.line("WARN", "one-time codes", "totp = external has no effect without [proxy]")
+        return
+    hosts = ", ".join(cfg.proxy_public_host)
+    if cfg.totp == "off":
+        rep.line("FAIL", "ACCESS FROM OUTSIDE", "%s is open to the outside with the Linux password alone. Whoever "
+                 "guesses or steals one password is in. Set \"totp = external\" in [auth], run \"srvmonctl totp\" "
+                 "for each person, then restart" % hosts)
+    else:
+        rep.line("OK", "outside access", "%s, with password and one-time code%s"
+                 % (hosts, ", view only" if cfg.proxy_read_only else ""))
+    if not cfg.proxy_read_only:
+        rep.line("WARN", "outside access", "read_only = no: administrators can switch servers off from the internet")
+    for net in cfg.proxy_trusted:
+        if net.is_loopback:
+            rep.line("WARN", "proxy", "trusted = %s: everybody with an account on this machine can also connect from "
+                     "there and claim to be any visitor. They still need password and code, but login limits per "
+                     "address do not hold for them. A page opened here as https://localhost no longer works" % net)
+        elif net.num_addresses > 256:
+            rep.line("WARN", "proxy", "trusted = %s covers %d addresses. Name only the proxy itself"
+                     % (net, net.num_addresses))
+    if cfg.proxy_client_ip_header == "X-Forwarded-For":
+        rep.line("OK", "proxy", "visitor address from X-Forwarded-For (the proxy must append to it)")
+    else:
+        rep.line("OK", "proxy", "visitor address from %s. The proxy must overwrite it: make sure visitors cannot reach "
+                 "the proxy in another way and send this header themselves" % cfg.proxy_client_ip_header)
+
+
+def _check_extras(cfg, rep):
+    from . import notify
+    names = notify.channels(cfg)
+    if names:
+        rep.line("OK", "notifications", "by %s for %s problems. Nothing was sent now; try it on the page under Settings"
+                 % (", ".join(names), "urgent" if cfg.notify_min_level == "crit" else "all"))
+        if not cfg.notify_link:
+            rep.line("WARN", "notifications", "[notify] link is empty: messages cannot lead to the page")
+        if cfg.notify_webhook_url.startswith("http:"):
+            rep.line("WARN", "notifications", "webhook_url is not https: others on the network can read the messages")
+        if cfg.notify_smtp_host and cfg.notify_smtp_security == "none":
+            rep.line("WARN", "notifications", "smtp_security = none: mail travels unencrypted to the mail server")
+    else:
+        rep.line("OK", "notifications", "off: problems are shown on the page only, nobody is told")
+    if cfg.checks:
+        rep.line("OK", "services", "%d watched: %s" % (len(cfg.checks), ", ".join(c.name for c in cfg.checks)))
+        if any(c.kind == "http" and not c.verify_tls for c in cfg.checks):
+            rep.line("WARN", "services", "verify_tls = no for: %s. A false certificate there goes unnoticed"
+                     % ", ".join(c.name for c in cfg.checks if c.kind == "http" and not c.verify_tls))
+        if any(c.kind == "ping" for c in cfg.checks) and not shutil.which("ping"):
+            rep.line("FAIL", "services", "a check uses ping, but the ping program is not installed")
+    if cfg.metrics_token:
+        rep.line("OK", "metrics", "/metrics answers with the token, not through the proxy")
+    if not shutil.which("smartctl", path="/usr/sbin:/usr/bin:/sbin:/bin"):
+        rep.line("WARN", "disk health", "smartctl is not installed here (package smartmontools): failing disks of the "
+                 "main node are not noticed early")
+
+
 def _check_node(cfg, node):
     """(name, ssh, stop/power rights, switching on). Changes nothing on the node."""
     from . import power, remote
@@ -171,6 +253,8 @@ def check(path):
     _check_tls(cfg, rep)
     _check_helper(cfg, rep)
     _check_data(cfg, rep)
+    _check_outside(cfg, rep)
+    _check_extras(cfg, rep)
     if any(n.bmc_address for n in cfg.nodes):
         from . import power
         tool = power.ipmitool_path()

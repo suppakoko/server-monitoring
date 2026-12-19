@@ -1,5 +1,6 @@
 # srvmon configuration (/etc/srvmon/srvmon.conf)
-# After a change:  /usr/local/bin/srvmonctl check && /usr/local/bin/srvmonctl restart
+# After a change:  /usr/local/bin/srvmonctl check && /usr/local/bin/srvmonctl reload
+# "reload" keeps everybody signed in. Only listen, port and data_dir in [server] need "srvmonctl restart".
 # Comments must be on their own line. Commented-out values show the defaults.
 
 [server]
@@ -23,6 +24,12 @@ allow_root = no
 #session_minutes = 60
 #max_failures = 5
 #lockout_minutes = 10
+# Second step at login: a 6-digit code from a phone app (Google Authenticator, Aegis, ...).
+#   off       the password is enough
+#   external  needed when coming through the reverse proxy, see [proxy]
+#   always    needed for every login and every power action
+# Each person needs a secret first:  srvmonctl totp
+#totp = off
 
 [monitor]
 # Seconds between two readings
@@ -35,11 +42,56 @@ allow_root = no
 #warn_disk = 85
 #crit_disk = 95
 #warn_temp = 85
+# The same names in [main] or [node:...] override the limit for that one machine.
 
 [power]
 # Allow shutdown and reboot of this main node from the web page. Off by default:
 # once it is off, the web page is gone too and cannot switch it on again.
 allow_main_power = no
+
+[notify]
+# Messages about trouble. Use one or more of mail, webhook and Telegram; with none of them nothing is sent.
+# Try it on the page: Settings, "send a test message".
+# crit = only what needs somebody now, warn = warnings as well
+#min_level = crit
+# Remind again after so many hours while a problem is open and nobody has taken it. 0 = never.
+#repeat_hours = 24
+#language = ko
+# Address of this page, put into the messages
+#link = https://monitor.example.org/
+# Mail. smtp_security: starttls (port 587), tls (port 465), none (port 25, without a password only)
+#smtp_host = mail.example.org
+#smtp_port = 587
+#smtp_security = starttls
+#smtp_user = srvmon
+#smtp_password = secret
+#mail_from = srvmon@example.org
+#mail_to = admin@example.org, second@example.org
+# Chat. webhook_kind: slack, teams (a Workflows address), discord, generic (plain JSON).
+# Whoever knows the address can post there: treat it like a password.
+#webhook_kind = slack
+#webhook_url = https://hooks.example.org/services/secret
+#telegram_token = 123456:replace-with-the-token-from-botfather
+#telegram_chat = 123456789
+
+[proxy]
+# Only for access from outside through a reverse proxy (nginx, Cloudflare Tunnel ...). Empty = no proxy.
+# Do not open the port of this program to the internet itself.
+# Address the proxy connects from. Every connection from there counts as "outside".
+#trusted = 192.0.2.5
+# Header in which the proxy names the visitor. It must overwrite what the visitor sent
+# (X-Real-IP, CF-Connecting-IP) or append to it (X-Forwarded-For).
+#client_ip_header = X-Forwarded-For
+# Name in the browser's address bar
+#public_host = monitor.example.org
+# yes = from outside one can look, but not switch off, stop or change anything
+#read_only = yes
+# Also set "totp = external" in [auth]: a Linux password alone must never be enough on the internet.
+
+[metrics]
+# For Prometheus: GET /metrics with "Authorization: Bearer TOKEN". Empty = off. At least 24 characters:
+#   openssl rand -hex 24
+#token =
 
 [main]
 # Name of this main node. Default: its host name.
@@ -61,3 +113,24 @@ allow_main_power = no
 #bmc_user = admin
 #bmc_password = secret
 #bmc_interface = lanplus
+#warn_temp = 75
+
+# Services to watch from this main node
+#[check:homepage]
+#kind = http
+#target = https://www.example.org/
+#label = Home page
+#interval = 60
+#timeout = 10
+#expect_status = 200-399
+#verify_tls = yes
+# Warn so many days before the certificate expires. 0 = never.
+#cert_warn_days = 21
+
+#[check:database]
+#kind = tcp
+#target = 192.0.2.20:5432
+
+#[check:gateway]
+#kind = ping
+#target = 192.0.2.1

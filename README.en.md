@@ -1,12 +1,16 @@
 # srvmon — watch and power-control a group of servers from a browser
 
-[한국어](README.md) · [Architecture](docs/ARCHITECTURE.md)
+[한국어](README.md) · [Architecture](docs/ARCHITECTURE.md) · guides in Korean: [access from outside](docs/REMOTE_ACCESS.ko.md), [maintenance](docs/MAINTENANCE.ko.md) · [Changelog](CHANGELOG.md)
 
 One **main node** runs a small HTTPS page that shows itself and any number of **sub nodes**.
 
 - Sign in with a **Linux account of the main node** (checked through PAM).
 - CPU, memory, network, disks, GPU (NVIDIA), temperatures, RAID, processes, history (90 days by default), usage report.
 - Administrators can switch nodes on, shut down, restart, force off, and stop processes.
+- Tells you by mail, Slack, Teams, Discord, Telegram or a webhook when something fails and when it is over; maintenance mode and acknowledgement stop the messages.
+- Watches web pages (with certificate expiry), TCP ports and devices by ping; reads disk health (SMART) and estimates when a disk will be full.
+- Optional access from outside through a reverse proxy: password plus phone code, read-only by default.
+- Optional `/metrics` for Prometheus.
 - Lists Slurm or PBS jobs when a scheduler is present. Korean and English.
 - Python 3.6+ standard library only. Sub nodes need sshd, awk and sudo; no agent runs there.
 
@@ -49,7 +53,19 @@ ssh -t 192.0.2.11 sudo sh ./node-setup.sh      # --monitor-only, --from MAIN_IP,
 sudo /usr/local/bin/srvmonctl check
 ```
 
-Other commands: `list`, `remove-node`, `restart`, `pubkey`, `bundle`.
+## Running it
+
+```sh
+sudo /usr/local/bin/srvmonctl doctor         # everything at a glance, with the next step for each problem
+sudo /usr/local/bin/srvmonctl backup         # settings, keys, phone codes, history; the file holds secrets
+sudo /usr/local/bin/srvmonctl restore FILE
+sudo /usr/local/bin/srvmonctl update --pull  # goes back to the present version by itself if the new one fails
+sudo /usr/local/bin/srvmonctl notify-test
+sudo /usr/local/bin/srvmonctl add-check      # web page, port or ping; asks step by step
+sudo /usr/local/bin/srvmonctl totp add USER  # phone code for logging in
+```
+
+Others: `list`, `remove-node`, `remove-check`, `reload` (keeps everybody signed in), `restart`, `pubkey`, `bundle`. Notifications are set up in `[notify]` of `/etc/srvmon/srvmon.conf`, where each line is explained.
 
 ## Power control
 
@@ -70,23 +86,29 @@ Shutdown of the main node itself is disabled unless `allow_main_power = yes`.
 - On sub nodes the key may run one validated command through sudo and has no terminal or forwarding. It can still run ordinary unprivileged commands.
 - Every signed-in user sees the process list and user names of all nodes.
 - BMC passwords are stored in plain text in `/etc/srvmon/srvmon.conf` (root:srvmon 640).
-- Keep it on an internal network or VPN; do not expose it to the internet.
+- Never open its port to the internet. From outside use, in this order: an SSH tunnel (`ssh -L 8443:127.0.0.1:8443 you@main`, then `https://localhost:8443`) or a VPN; Cloudflare Tunnel with an Access policy; your own nginx with a real certificate. Examples: `deploy/cloudflared-example.yml`, `deploy/nginx-srvmon.conf.example`. With a proxy set `totp = external` in `[auth]` and fill in `[proxy]`.
 - LDAP/SSSD accounts should work because the system's normal PAM rules are used, but this is untested. FreeIPA or Active Directory access rules may need the service name `srvmon`.
 
 ## Tested
 
-`tests/e2e/run.sh` covers installation, login, monitoring, delivery of power commands, node failure, upgrade and removal in containers: Rocky Linux 9, AlmaLinux 8, Ubuntu 22.04. On CentOS 7 only node preparation, SSH access and data collection were tried, not the services.
+`tests/e2e/run.sh` covers installation, login, monitoring, delivery of power commands, node failure, notifications (to a fake mail server and webhook), access through nginx with phone codes, backup and restore, upgrade from 1.1, roll-back of a failed update and removal in containers: Rocky Linux 9, AlmaLinux 8, Ubuntu 22.04. On CentOS 7 only node preparation, SSH access and data collection were tried, not the services.
 
-Not tested: real power-off or power-on (commands were recorded by stubs, the BMC was simulated), SELinux in enforcing mode, `--open-firewall`, LDAP, dozens of nodes. Try it on a node you can afford to lose first.
+Not tested: real power-off or power-on (commands were recorded by stubs, the BMC was simulated), SELinux in enforcing mode on sub nodes, `--open-firewall`, LDAP, dozens of nodes, the real chat and mail services, a real Cloudflare tunnel, SMART of real disks. Try it on a node you can afford to lose first.
 
-## Not included
+## Not included, and when to use something else
 
-User and group management, web terminal, VNC, file explorer, solver and licence management, firewall settings, job submission, e-mail alerts.
+User and group management, web terminal, VNC, file explorer, solver and licence management, firewall settings, job submission, custom dashboards, log collection, Windows, SNMP, high availability. If the main node stops, so do monitoring and messages: let something elsewhere watch its `/healthz`.
+
+- **Zabbix**: hundreds of hosts, SNMP devices, Windows, escalations, discovery. Needs a database and usually agents.
+- **Prometheus + Grafana**: metrics of your own applications, free queries and dashboards. Several programs to set up.
+- **Netdata**: per-second detail and many ready-made alerts; an agent on every host.
+- **Uptime Kuma**: only whether sites and services are up, with more than 90 notification services. Needs Docker or Node.js.
+- **Nagios**: when you already have many plugins for it.
 
 ## Update, remove
 
 ```sh
-git pull && sudo ./install.sh
+sudo /usr/local/bin/srvmonctl update --pull      # from 1.1 or older: git pull && sudo ./deploy/srvmonctl update .
 sudo ./uninstall.sh            # keeps settings and data; --purge deletes them
 ```
 

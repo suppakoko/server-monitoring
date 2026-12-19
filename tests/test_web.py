@@ -21,16 +21,24 @@ from srvmon import audit, auth, config, web  # noqa: E402
 PASSWORD = "good"
 
 
-def fake_authenticate(cfg, user, password, known=False):
+def fake_authenticate(cfg, user, password, known=False, otp=None, external=False):
     fake_authenticate.known.append(known)
     if user == "outage":
         raise auth.HelperError("helper down")
     if password != PASSWORD or user not in ("ann", "boss"):
         return None
-    return auth.User(user, 1000, [user], user == "boss" and not fake_authenticate.demoted)
+    if auth.otp_needed(cfg, external):
+        if user == "ann":
+            raise auth.OtpNeeded("otp_not_set_up")
+        if not otp:
+            raise auth.OtpNeeded("otp_required")
+        if otp != "123456":
+            raise auth.WrongCode(fake_authenticate.alarm)
+    return auth.User(user, 1000, [user] + ["wheel"] * (user == "boss"), user == "boss" and not fake_authenticate.demoted)
 
 
 fake_authenticate.known = []
+fake_authenticate.alarm = False
 
 
 class FakeCollector(object):
@@ -88,7 +96,7 @@ class WebCase(unittest.TestCase):
             with open(os.path.join(static, name), "w") as f:
                 f.write(text)
         os.symlink("/etc/passwd", os.path.join(static, "link.js"))
-        fake_authenticate.demoted = False
+        fake_authenticate.demoted = fake_authenticate.alarm = False
         self.cfg = config.Config()
         self.cfg.data_dir, self.cfg.listen, self.cfg.port = self.data, "127.0.0.1", 0
         self.cfg.tls_cert, self.cfg.tls_key = self.cert, self.key
