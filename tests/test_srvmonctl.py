@@ -239,6 +239,9 @@ class OpsCase(unittest.TestCase):
         names = self.ops._DATA_NAME.pattern
         cfg = mock.Mock(service_user=pwd.getpwuid(os.geteuid()).pw_name, data_dir=home)
         packed = os.path.join(self.folder, "data.tar")
+        vanished = "import os\n_list = os.listdir\nos.listdir = lambda p: _list(p) + ['notify-queue.json.new']\n"
+        with open(packed, "wb") as f:       # the service writes such files all the time; a backup must not trip over them
+            self.assertIsNone(self.ops.service_python(cfg, vanished + self.ops._PACK, [home, names], stdout=f))
         for python36 in (False, True):
             code = self.ops._PACK.replace('hasattr(db, "backup")', "False") if python36 else self.ops._PACK
             with open(packed, "wb") as f:
@@ -286,6 +289,8 @@ class OpsCase(unittest.TestCase):
         hook = b"[notify]\nwebhook_kind = slack\nwebhook_url = https://hooks.example.org/%s\n"
         cases = {"admin_groups": b"[auth]\nadmin_groups = users\n", "allow_root": b"[auth]\nallow_root = yes\n",
                  "allow_groups": b"[auth]\nallow_groups = x\n", "totp": b"[auth]\ntotp = external\n",
+                 "[terminal] enabled": b"[terminal]\nenabled = yes\n", "[terminal] external": b"[terminal]\nexternal = yes\n",
+                 "[main] ssh_port": b"[main]\nssh_port = 2200\n",
                  "allow_main_power": b"[power]\nallow_main_power = yes\n",
                  "public_host": b"[proxy]\ntrusted = 192.0.2.5\npublic_host = a.example.org\n",
                  "read_only": b"[proxy]\nread_only = no\n", "webhook": hook % b"AAAA",
@@ -307,6 +312,9 @@ class OpsCase(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.ops.show_differences(self.view(base), self.view(base))
         self.assertIn("all as it is now", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:       # the present conf is damaged: that is why one restores
+            self.ops.show_differences(self.ops.security_view(self.ops.config.Config(), "-", []), self.view(base))
+        self.assertIn("node:n01", out.getvalue())
 
     def local_backup(self, name="b.tar.gz", **patches):
         home = os.path.join(self.folder, "data")
@@ -389,6 +397,60 @@ class OpsCase(unittest.TestCase):
                          "\n# about b\n[check:a]\nkind = ping\n[node:b]\naddress = 2\n")
         self.assertEqual(self.ctl.without_section(text, "check", "a"),
                          "[node:a]\naddress = 1\n\n# about b\n[node:b]\naddress = 2\n")
+
+    def test_set_value(self):
+        put = self.ops.set_value
+        self.assertEqual(put("[a]\nx = 1\nkey: no\n[b]\nkey = no\n", "a", "key", "yes"), "[a]\nx = 1\nkey = yes\n[b]\nkey = no\n")
+        self.assertEqual(put("[a]\n# about key\n#key = no\nx = 1\n", "a", "key", "yes"),
+                         "[a]\n# about key\n#key = no\nkey = yes\nx = 1\n")
+        self.assertEqual(put("[a]\nkeys = 1\n[b]\nx = 1", "b", "key", "yes"), "[a]\nkeys = 1\n[b]\nkey = yes\nx = 1\n")
+        self.assertEqual(put("[a]\nx = 1", "b", "key", "yes"), "[a]\nx = 1\n\n[b]\nkey = yes\n")
+        # The commented [node:...] example at the end of our own conf has an ssh_port of another kind.
+        self.assertEqual(put("[main]\n#name = x\n\n#[node:n01]\n#ssh_port = 22\n", "main", "ssh_port", 2222),
+                         "[main]\nssh_port = 2222\n#name = x\n\n#[node:n01]\n#ssh_port = 22\n")
+
+    def test_own_ssh_port(self):
+        cfg = mock.Mock()
+        cfg.main.ssh_port = 22
+        for settings, answering, result in (
+                ({"port": ["22"]}, {22}, (22, True)), ({"port": ["2200", "22"]}, {22, 2200}, (2200, True)),
+                ({"port": ["2200", "22"]}, {22}, (22, True)), ({}, {22}, (22, True)), ({"port": ["2200"]}, set(), (2200, False))):
+            with mock.patch.object(self.ops, "sshd_settings", return_value=settings), \
+                    mock.patch.object(self.ops, "listening", side_effect=lambda p: p in answering):
+                self.assertEqual(self.ops.own_ssh_port(cfg), result)
+
+    def test_listening(self):
+        import socket
+        for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.bind((address, 0))
+                port = s.getsockname()[1]
+                self.assertFalse(self.ops.listening(port))
+                s.listen(1)
+                self.assertTrue(self.ops.listening(port), address)
+                s.settimeout(0.2)
+                with self.assertRaises(socket.timeout):
+                    s.accept()              # it was not connected to
+        with socket.socket() as s:          # another address of ours is not the one the terminal uses
+            s.bind(("127.0.0.2", 0))
+            s.listen(1)
+            self.assertFalse(self.ops.listening(s.getsockname()[1]))
+
+    def test_terminal_says_what_is_true_outside(self):
+        proxy = b"[proxy]\ntrusted = 192.0.2.5\npublic_host = a.example.org\n"
+        for conf, en, ko in ((b"", "No access from outside", "설정돼 있지 않습니다"),
+                             (proxy, "stays closed. ", "막혀 있습니다."),
+                             (proxy + b"[terminal]\nexternal = yes\n", "as long as [proxy] read_only", "인 동안 막혀"),
+                             (proxy + b"read_only = no\n[terminal]\nexternal = yes\nidle_minutes = 7\n", "ALSO BE OPEN", "외부 접속에서도 열립니다")):
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(conf)
+                f.flush()
+                text = self.ops.terminal_texts(self.ctl.load(f.name))["on"]
+            self.assertIn(en.replace("stays closed. ", "([proxy]) it stays closed."), text[0])
+            self.assertIn(ko, text[1])
+            self.assertEqual("stays closed" in text[0], b"read_only = no" not in conf and bool(conf))
+        self.assertIn("7 minutes", text[0])
+        self.assertIn("7분", text[1])
 
     def test_permissions(self):
         cfg = mock.Mock(port=443, checks=[], service_user=pwd.getpwuid(os.geteuid()).pw_name)

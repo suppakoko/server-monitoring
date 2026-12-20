@@ -84,6 +84,8 @@ sudo systemctl disable --now srvmon srvmon-helper srvmon-smart.timer
 | 웹 페이지·포트·장비 점검 추가 / 빼기 | `sudo /usr/local/bin/srvmonctl add-check` / `remove-check 이름` |
 | 설정 파일을 고친 뒤 적용(로그인 유지) | `sudo /usr/local/bin/srvmonctl reload` |
 | `[server]`의 포트나 주소를 고친 뒤 | `sudo /usr/local/bin/srvmonctl restart` |
+| 웹 터미널 켜기 / 끄기 ([안내](TERMINAL.ko.md)) | `sudo /usr/local/bin/srvmonctl terminal on` / `terminal off` |
+| 메인 서버를 화면에서 끌 수 있게 / 없게 ([먼저 읽을 것](TERMINAL.ko.md#메인-서버-전원)) | `sudo /usr/local/bin/srvmonctl main-power on` / `main-power off` |
 | 휴대폰 코드 만들기 / 지우기 / 목록 | `sudo /usr/local/bin/srvmonctl totp add 계정` / `totp remove 계정` / `totp list` |
 | 알림 시험 | `sudo /usr/local/bin/srvmonctl notify-test` |
 

@@ -16,6 +16,14 @@ ingress:
     path: ^/metrics$
     service: http_status:404
 
+  # The terminal in the browser. Cloudflare passes WebSockets on without being asked, so it is closed here.
+  # Opening it is not advised (docs/TERMINAL.ko.md). If it must be, delete these three lines; srvmon also wants
+  # [terminal] external = yes, [proxy] read_only = no and a phone code. Cloudflare may cut terminals when it
+  # restarts its own servers.
+  - hostname: monitor.example.org
+    path: ^/api/terminal
+    service: http_status:404
+
   - hostname: monitor.example.org
     service: https://127.0.0.1:8443
     originRequest:

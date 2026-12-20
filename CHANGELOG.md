@@ -1,5 +1,24 @@
 # 바뀐 점
 
+## 1.3.0
+
+**새 기능** (둘 다 처음에는 꺼져 있고 관리자만 씁니다. [안내](docs/TERMINAL.ko.md))
+- **웹 터미널**: 브라우저에서 메인 서버와 하부 서버의 명령 창을 엽니다. 그 서버의 본인 계정과 비밀번호로 로그인하며, srvmon이 권한을 더 주지 않습니다. 켜기: `sudo /usr/local/bin/srvmonctl terminal on`
+- **메인 서버 전원을 명령으로 허용**: `sudo /usr/local/bin/srvmonctl main-power on`. 끄면 화면에서 다시 켤 수 없다는 점을 먼저 알려 줍니다.
+- 로그인한 사람을 관리자 그룹에서 빼거나 계정을 잠그면 1분쯤 안에 적용됩니다. 전에는 다시 로그인할 때까지 그대로였습니다.
+- `doctor`가 두 기능의 상태와, 터미널이 실제로 연결될 수 있는지 봅니다.
+
+**고친 것**
+- 백업과 업데이트가 드물게 `No such file or directory`로 시작 전에 멈추던 문제. 1.2에서 올릴 때 이 말이 나오면 같은 명령을 한 번 더 실행하세요. 바뀐 것은 없습니다.
+- 오래된 SSH(OpenSSH 8.4 이하)가 확인하지 않은 주소를 신뢰 목록(`known_hosts`)에 스스로 더하던 것을 막았습니다.
+
+**올리기 전에 확인하세요**
+- 터미널과 메인 서버 전원은 직접 켜기 전에는 꺼져 있습니다. `sudo /usr/local/bin/srvmonctl update --pull`로 올립니다.
+- 외부 접속을 쓴다면 예시 파일의 터미널 부분을 보세요. Cloudflare를 쓰면 `^/api/terminal`을 막는 규칙을 기존 설정에도 넣기를 권합니다.
+- VPN으로 들어온 사람은 내부 사용자로 봅니다. 터미널을 켠다면 `[auth] totp = always`를 권합니다([설명](docs/TERMINAL.ko.md#vpn으로-접속하는-경우)).
+
+**English summary**: a terminal in the browser for administrators (`srvmonctl terminal on|off`, off by default; people sign in to the server with their own account, srvmon adds no rights, what is typed is not recorded) and `srvmonctl main-power on|off` for shutdown and restart of the main node (a shutdown cannot be undone from the page). Removing somebody from the administrators or locking the account now takes effect within about a minute. The terminal and main node power stay off unless you switch them on.
+
 ## 1.2.0
 
 **새 기능**

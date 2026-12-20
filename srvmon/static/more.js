@@ -75,15 +75,33 @@ function activities(entries) {
   }
   return out;
 }
+/* Why somebody lost the rights or was signed out, in the server's words -> ours */
+function rightsWhy(text) {
+  const late = /^the account could not be checked for (\d+) minutes$/.exec(text);
+  if (late) return L(`계정을 ${late[1]}분 동안 확인할 수 없었음`, `the account could not be checked for ${late[1]} minutes`);
+  return { 'the account does not exist any more': L('계정이 없어짐', 'the account no longer exists'), 'the account is locked or expired': L('계정이 잠겼거나 기한이 끝남', 'the account is locked or has expired'), 'another account has this name now': L('같은 이름의 다른 계정으로 바뀜', 'another account has this name now'),
+    'not in allow_groups any more': L('이 화면을 쓸 수 있는 그룹에서 빠짐', 'no longer in a group that may use these pages'), 'not in admin_groups': L('관리자 그룹에서 빠짐', 'not in an administrator group') }[text] || text;
+}
 function activityText(a) {
   const ref = { bad_password: L('비밀번호가 틀려 실행하지 않음', 'not run, wrong password'), bad_credentials: L('비밀번호나 계정이 맞지 않음', 'wrong account or password'), locked: L('여러 번 틀려 잠김', 'locked after several failures'), confirm_required: L('메인 서버 이름을 확인하지 않아 실행하지 않음', 'not run, main server not confirmed'), forbidden: L('권한이 없어 실행하지 않음', 'not run, no permission'), read_only: L('외부 접속이라 실행하지 않음', 'not run, connected from outside'), otp_required: L('비밀번호는 맞고, 6자리 숫자를 묻는 단계', 'password right, code asked for'), otp_not_set_up: L('비밀번호는 맞지만 2단계 로그인 미등록', 'password right, two-step sign-in not set up'), unknown_event: L('이미 끝난 문제', 'already over'), unknown_node: L('없는 서버라 실행하지 않음', 'not run, unknown server') }[a.raw.replace(/^refused: ?/, '')] || L('실행하지 않음', 'not run');
   const end = { ok: L('명령 전달됨', 'command accepted'), failed: (outcomeOf(a.raw.replace(/^failed: ?/, '')) === 'untouched' ? L('전달 안 됨', 'not delivered') : L('전달됐는지 모름', 'not confirmed')) + (a.why ? ': ' + a.why : ''), refused: ref, requested: L('결과 기록 없음', 'no result recorded'), other: a.raw }[a.outcome];
-  const who = h('b', null, a.user + L(' 님이 ', ' ')), on = h('b', null, a.servers.map(nameOf).join(', '));
+  const who = a.user === '(unknown account)' ? h('b', null, L('누군가 없는 계정 이름으로 ', 'Somebody, with an account name that does not exist, ')) : h('b', null, a.user + L(' 님이 ', ' ')), on = h('b', null, a.servers.map(nameOf).join(', '));
   if (a.power) return [who, L([on, ' 서버 ', POWER_WORDS[a.action]()], [POWER_WORDS[a.action](), ': ', on]), ' · ', end];
   const kill = /^kill/.test(a.action) && /^(\S+) pid (\S+)/.exec(a.target || '');
   if (kill) return [who, L(`${nameOf(kill[1])} 서버의 프로그램(번호 ${kill[2]}) 끝내기`, `end program no. ${kill[2]} on ${nameOf(kill[1])}`), ' · ', a.outcome === 'ok' ? L('요청 보냄', 'request sent') : end];
   if (a.action === 'login') return [who, a.outcome === 'ok' ? L('로그인', 'signed in') + (a.target === 'from outside' ? L(' (외부에서)', ' (from outside)') : '') : [L('로그인 실패 · ', 'failed to sign in · '), end]];
   if (a.action === 'maintenance') return [who, on, a.outcome !== 'ok' ? [L(' 점검 표시 · ', ' maintenance · '), end] : /ended/.test(a.raw) ? L(' 점검을 끝냄', ': maintenance ended') : L(' 점검 중으로 표시', ': marked as under maintenance')];
+  if (a.action === 'rights') {
+    const [, what, why] = /^ok: (signed out|not an administrator any more): (.*)$/.exec(a.raw) || [];
+    return [h('b', null, a.user), ' · ', what === 'signed out' ? L('저절로 로그아웃됨', 'signed out automatically') : what ? L('관리자 권한이 해제됨', 'is no longer an administrator') : a.raw, why && ' · ' + rightsWhy(why)];
+  }
+  if (/^terminal (open|close|sign-in)$/.test(a.action)) {
+    const open = a.action === 'terminal open', why = { exit: L('접속이 끝남', 'ended'), idle: L('오래 쓰지 않아 끊김', 'not used'), max_time: L('시간 한도', 'time limit'), signed_out: L('로그아웃', 'signed out'), off: L('기능 꺼짐', 'switched off'), error: L('오류', 'error'), closed: L('탭을 닫음', 'tab closed'), lost: L('연결 끊김', 'connection lost') };
+    const [, node, rest] = /^(\S*)\s*(.*)$/.exec(a.target || '') || [], as = /^\(/.test(rest || '') ? '' : (rest || '').replace(/^as /, ''), unknown = rest === '(unknown account)', reason = (/^ok: (\w+)/.exec(a.raw) || [])[1];
+    if (a.action === 'terminal sign-in') return [who, h('b', null, nameOf(node || '')), as ? L(` 서버의 터미널에 ${as} 계정으로 로그인`, `: signed in to the terminal as ${as}`) : L(' 서버의 터미널에 로그인', ': signed in to the terminal')];
+    if (open && a.outcome === 'refused') return [who, h('b', null, nameOf(node || '')), L(' 서버의 터미널을 열려고 함 · ', ': tried to open a terminal · '), unknown ? L('그 서버에 없는 계정 이름이라 열지 않음', 'not opened, no such account on that server') : end];
+    return [open ? who : h('b', null, a.user + ' · '), h('b', null, nameOf(node || '')), open ? L(' 서버의 터미널을 엶', ': opened a terminal') : L(' 서버의 터미널이 닫힘', ': terminal closed'), as && L(` (계정 ${as})`, ` (account ${as})`), !open && why[reason] ? ' · ' + why[reason] + (/nobody signed in/.test(a.raw) ? L(', 로그인하지 않음', ', nobody signed in') : '') : ''];
+  }
   if (a.action === 'password alarm') return [h('b', null, '⚠ ' + a.user), L(` 계정: 비밀번호는 맞고 6자리 숫자는 여러 번 틀림 (${a.target === 'from outside' ? '외부' : '내부'}). 다른 사람이 비밀번호를 알고 있을 수 있음`, `: right password with wrong codes, several times (${a.target === 'from outside' ? 'from outside' : 'inside'}). Somebody else may know the password`)];
   if (a.action === 'close' && a.outcome === 'ok') { const m = /^(\S+) (.+)$/.exec(a.target || ''); if (m) return [who, h('b', null, nameOf(m[1])), L(' 문제를 처리 완료로 닫음 ', ': closed as done '), h('span', { class: 'muted' }, '(' + subjectWord(m[2]) + ')' + a.raw.replace(/^ok:?/, ' ·').replace(/ ·$/, ''))]; }
   if (a.action === 'ack') { const m = /^(\S+) (.+)$/.exec(a.target || ''); return [who, m && a.outcome === 'ok' ? [h('b', null, nameOf(m[1])), L(' 문제를 확인했다고 표시 ', ': marked as being on it '), h('span', { class: 'muted' }, '(' + subjectWord(m[2]) + ')')] : [L('문제 확인 표시 · ', 'mark a problem · '), end]]; }

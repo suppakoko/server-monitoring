@@ -210,3 +210,45 @@ The site must never be reachable from the internet with the Linux password alone
 - Files in `data_dir` also: `known-addresses.json` (0600, from where each user has signed in before).
 - Notification kinds += `lost`; `pam_service` must be `srvmon` or start with `srvmon`.
 - Login failures from outside and from inside are counted separately, in the web process and in the helper: outside failures never block inside sign-ins.
+
+# Contract additions in 1.3: terminal for administrators
+Off without configuration. `[terminal] enabled = yes|no (no) · idle_minutes (15) · max_hours (8) · external = yes|no (no)`; `[main] ssh_port (22)`.
+**Principle: no new rights.** The web process (user srvmon) runs the plain `ssh` client on a pty; the person signs in to the target with their own account
+and password at ssh's own prompt. srvmon's monitoring key is never offered, the password is never stored, logged or parsed.
+
+- `terminal.py` [web]: ssh argv = list, `-F /dev/null`, `-e none` (EscapeChar none: `~!`/`~C` would be a shell as srvmon), PermitLocalCommand no, ProxyCommand none,
+  ClearAllForwardings yes, ForwardAgent no, ForwardX11 no, IdentitiesOnly yes + IdentityFile none, IdentityAgent none, PubkeyAuthentication no, ControlMaster/ControlPath none,
+  GSSAPI no, NumberOfPasswordPrompts 3, StrictHostKeyChecking yes, ServerAliveInterval 30, minimal environment, `--` before the host. Known hosts: data_dir/.ssh/known_hosts;
+  for the main node a private file made from /etc/ssh/ssh_host_*_key.pub, target 127.0.0.1 port `[main] ssh_port`.
+- `POST /api/terminal {node, login}` admin -> `{ticket}`: random, single use, 30 s, bound to the session and node. `login` defaults to the signed-in user (USER_RE).
+  Errors: 404 `terminal_off`, 403 `forbidden|read_only`, 429 `busy` (3 per person, 12 in all; opening is rate-limited).
+- `GET /api/terminal/ws`: WebSocket (RFC 6455) after Host, Origin and session checks like a POST. The ticket is the first message, never in the URL.
+  Client -> server: binary = input for ssh; text JSON `{"type":"resize","cols","rows"}`, `{"type":"active"}` = a person is there (see "As built"). Server -> client: binary = output; text JSON `{"type":"end","reason"}`.
+  Reasons: `exit idle max_time signed_out off error`. Frame <= 64 KB, masked frames required, no extensions; slow reader = back-pressure on the pty, not memory.
+- The ssh process group is ended when the socket closes, the session ends, the person loses admin rights or the terminal is switched off (reload), or srvmon stops.
+- Outside sessions: only with `external = yes` and `read_only = no` and TOTP used; otherwise refused.
+- Audit: `terminal open|close` with node, login, duration, reason. Never the content.
+- `GET /api/me` += `terminal: bool` (this session may open one). Node JSON power flags for the main node follow `allow_main_power` as before.
+- Front end: `/terminal.html#NODE`, a page of its own in a new tab. xterm.js is vendored under `static/vendor/` with its licence, version and checksum.
+  If it needs inline styles, only this page gets a wider `style-src`; scripts stay `'self'`. Pages with data keep the strict policy.
+- As built, server side:
+  - `POST /api/terminal` also answers 429 `locked` (with `Retry-After`): as many terminals as `max_failures` within `lockout_minutes` in which ssh asked for a password and
+    nobody got in. Otherwise three tries per ssh would be a way to guess the passwords of others. It is read from the mode of the pty (echo off = asks, raw = signed in), never from the text.
+    Tickets and terminals in which nobody has signed in yet count as failures to come (`busy`). Opening: 10 per minute and person (`busy`). A ticket counts as a terminal until it is
+    used or 30 s old. 403 `forbidden` also if `external = no` or no code was used. 401 if the account has been locked meanwhile.
+  - The ticket is the plain text of the first message, within 10 s. A message may come in several frames, 64 KB in all. Unknown JSON `type`s are ignored; broken ones end it.
+  - Ends are noticed within a second. Lost admin rights, a target that left the conf or changed its address, and a service stop are `off`. Only `{"type":"active"}` counts against
+    `idle_minutes` and as activity of the session. The page sends it for real key, paste and pointer events, at most every few seconds. Input bytes do not count: the page also answers
+    questions in the output (`ESC[6n`), so a hostile server could keep an abandoned terminal open. A browser that answers no ping for 75 s is gone.
+  - Audit: `terminal open` target `NODE (not signed in)`, then `terminal sign-in` target `NODE LOGIN`, then `terminal close` with the name, or `(not signed in)` again: a name nobody got in with
+    may be a password typed in the wrong field. Main node: the login must be an existing account (else 400 and target `NODE (unknown account)`, ssh is not started), so the name is there from
+    the start and there is no `sign-in` line. Result of `close`: `ok: REASON after N s`, plus `, nobody signed in`; REASON may also be `closed` (tab closed) or `lost`.
+  - Output is at most 4 MB/s per terminal, so that a flood does not slow down the pages. Open terminals are in none of the connection and request limits of the pages (own limit: 12).
+  - Every WebSocket request needs an `Origin` header, from inside too. `terminal.html` gets the same strict policy as the other pages.
+- `rights.py` [web]: every minute, at a reload and before a ticket, each name with a live session is looked up again. Lost `admin_groups` membership demotes the session, for every route;
+  a locked, expired or deleted account, another uid or lost `allow_groups` membership ends it. Rights never grow. Audit: action `rights`, result `ok: signed out: ...` or
+  `ok: not an administrator any more: ...`. "Not found" may be an outage of LDAP: a group nobody knows any more, a user who is not local, NSS that hangs and a helper without an answer keep the
+  last answer for 15 minutes. After that the session loses its administrator rights; a user not found for that long is signed out.
+- Helper: `{"op":"account","user"}` -> `{"ok":true,"open":bool}`. Answers only for names that signed in through it within the life of a session (kept in `helper_state/signed-in.json`, root 0600);
+  every other name gets the same `not_signed_in`. Local accounts: lock, expiry and password age straight from `/etc/shadow` (PAM's account step does not see `usermod -L`). Others: PAM's
+  account step, but not if the service uses pam_faillock or pam_tally: on RHEL 8 that step sets the count of failed sign-ins to zero. For those only deletion and groups are noticed.

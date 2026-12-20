@@ -1,12 +1,12 @@
 # srvmon — watch and power-control a group of servers from a browser
 
-[한국어](README.md) · [Architecture](docs/ARCHITECTURE.md) · guides in Korean: [access from outside](docs/REMOTE_ACCESS.ko.md), [maintenance](docs/MAINTENANCE.ko.md) · [Changelog](CHANGELOG.md)
+[한국어](README.md) · [Architecture](docs/ARCHITECTURE.md) · guides in Korean: [access from outside](docs/REMOTE_ACCESS.ko.md), [maintenance](docs/MAINTENANCE.ko.md), [terminal](docs/TERMINAL.ko.md) · [Changelog](CHANGELOG.md)
 
 One **main node** runs a small HTTPS page that shows itself and any number of **sub nodes**.
 
 - Sign in with a **Linux account of the main node** (checked through PAM).
 - CPU, memory, network, disks, GPU (NVIDIA), temperatures, RAID, processes, history (90 days by default), usage report.
-- Administrators can switch nodes on, shut down, restart, force off, and stop processes.
+- Administrators can switch nodes on, shut down, restart, force off, and stop processes. Optional terminal in the browser for administrators (off by default).
 - Tells you by mail, Slack, Teams, Discord, Telegram or a webhook when something fails and when it is over; maintenance mode and acknowledgement stop the messages.
 - Watches web pages (with certificate expiry), TCP ports and devices by ping; reads disk health (SMART) and estimates when a disk will be full.
 - Optional access from outside through a reverse proxy: password plus phone code, read-only by default.
@@ -65,7 +65,7 @@ sudo /usr/local/bin/srvmonctl add-check      # web page, port or ping; asks step
 sudo /usr/local/bin/srvmonctl totp add USER  # phone code for logging in
 ```
 
-Others: `list`, `remove-node`, `remove-check`, `reload` (keeps everybody signed in), `restart`, `pubkey`, `bundle`. Notifications are set up in `[notify]` of `/etc/srvmon/srvmon.conf`, where each line is explained.
+Others: `terminal on|off`, `main-power on|off`, `list`, `remove-node`, `remove-check`, `reload` (keeps everybody signed in), `restart`, `pubkey`, `bundle`. Notifications are set up in `[notify]` of `/etc/srvmon/srvmon.conf`, where each line is explained.
 
 ## Power control
 
@@ -77,7 +77,15 @@ Others: `list`, `remove-node`, `remove-check`, `reload` (keeps everybody signed 
 
 For IPMI enable *IPMI over LAN* in the BMC. For Wake-on-LAN enable it in the BIOS, turn off ErP/deep sleep, check `ethtool IFACE` for `Wake-on: g`, and use a wired card in the same network segment. A Wake-on-LAN packet is never acknowledged, so "sent" does not mean "on".
 
-Shutdown of the main node itself is disabled unless `allow_main_power = yes`.
+Shutdown and restart of the main node itself are off by default: `sudo /usr/local/bin/srvmonctl main-power on` allows them. **A shutdown cannot be undone from the page**, because the page goes down with the machine; somebody needs the power button or the machine's own BMC.
+
+## Terminal in the browser
+
+```sh
+sudo /usr/local/bin/srvmonctl terminal on        # or off, which also closes open terminals
+```
+
+Administrators then get a terminal for the main node and every sub node. It adds no rights: srvmon runs a plain `ssh`, and the person signs in to that machine with their own account and password. srvmon's key is never offered; forwarding and ssh escape commands are disabled. The audit log records who opened which node, as which account, and for how long, never what was typed. What is typed, passwords included, does pass through the web service on the main node. Terminals close after 15 idle minutes, after 8 hours, on sign-out and when switched off. From outside they are refused unless `[terminal] external = yes`, `[proxy] read_only = no` and a phone code was used; a VPN is the better way. People who come through a VPN count as inside, so administrators have the terminal and power there: set `totp = always` in that case. The sub node sees the main node as the source of every terminal, so fail2ban or `PerSourcePenalties` (OpenSSH 9.8+) there may shut out srvmon's monitoring too after mistyped passwords; exempt the main node's address if that happens (`ignoreip`, `PerSourcePenaltyExemptList`).
 
 ## Security
 
@@ -91,13 +99,13 @@ Shutdown of the main node itself is disabled unless `allow_main_power = yes`.
 
 ## Tested
 
-`tests/e2e/run.sh` covers installation, login, monitoring, delivery of power commands, node failure, notifications (to a fake mail server and webhook), access through nginx with phone codes, backup and restore, upgrade from 1.1, roll-back of a failed update and removal in containers: Rocky Linux 9, AlmaLinux 8, Ubuntu 22.04. On CentOS 7 only node preparation, SSH access and data collection were tried, not the services.
+`tests/e2e/run.sh` covers installation, login, monitoring, delivery of power commands, node failure, notifications (to a fake mail server and webhook), access through nginx with phone codes, the browser terminal, backup and restore, upgrade from 1.1 and 1.2, roll-back of a failed update and removal in containers: Rocky Linux 9, AlmaLinux 8, Ubuntu 22.04. On CentOS 7 only node preparation, SSH access and data collection were tried, not the services.
 
 Not tested: real power-off or power-on (commands were recorded by stubs, the BMC was simulated), SELinux in enforcing mode on sub nodes, `--open-firewall`, LDAP, dozens of nodes, the real chat and mail services, a real Cloudflare tunnel, SMART of real disks. Try it on a node you can afford to lose first.
 
 ## Not included, and when to use something else
 
-User and group management, web terminal, VNC, file explorer, solver and licence management, firewall settings, job submission, custom dashboards, log collection, Windows, SNMP, high availability. If the main node stops, so do monitoring and messages: let something elsewhere watch its `/healthz`.
+User and group management, VNC, file explorer, solver and licence management, firewall settings, job submission, custom dashboards, log collection, Windows, SNMP, high availability. If the main node stops, so do monitoring and messages: let something elsewhere watch its `/healthz`.
 
 - **Zabbix**: hundreds of hosts, SNMP devices, Windows, escalations, discovery. Needs a database and usually agents.
 - **Prometheus + Grafana**: metrics of your own applications, free queries and dashboards. Several programs to set up.

@@ -61,7 +61,10 @@ sudo /usr/local/bin/srvmonctl restart
 | `[monitor] interval` | 10 | 몇 초마다 확인할지 |
 | `[monitor] retention_days` | 90 | 기록 보관 기간 |
 | `[monitor] warn_disk`, `crit_disk` | 85, 95 | 디스크가 몇 % 차면 주의/위험으로 표시할지 |
-| `[power] allow_main_power` | no | 메인노드 종료·재시작 허용 |
+| `[power] allow_main_power` | no | 메인노드 종료·재시작 허용. 명령 `main-power on`이 쉬움 |
+| `[terminal] enabled` | no | [웹 터미널](TERMINAL.ko.md). 명령 `terminal on`이 쉬움 |
+| `[terminal] idle_minutes`, `max_hours` | 15, 8 | 쓰지 않으면 15분, 길어도 8시간 뒤 닫힘 |
+| `[main] ssh_port` | 22 | 메인노드 자신의 SSH 포트. 위 두 명령이 알아서 적음 |
 
 알림은 `[notify]`, 웹·포트·장비 점검은 `[check:이름]`(명령 `add-check`로 추가하는 것이 쉬움), 외부 접속은 [`[proxy]`](REMOTE_ACCESS.ko.md), Prometheus는 `[metrics]`에 적습니다. 서버 하나만 경고 기준을 다르게 하려면 그 서버의 `[node:이름]` 아래에 `warn_disk = 95`처럼 같은 이름으로 적습니다.
 

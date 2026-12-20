@@ -1,9 +1,10 @@
 """Commands of srvmonctl for running srvmon over the years: doctor, backup, restore, update, notify-test,
-totp, add-check. `ctl` is the srvmonctl program itself; it sets this on import."""
+totp, add-check, terminal, main-power. `ctl` is the srvmonctl program itself; it sets this on import."""
 import codecs
 import fcntl
 import filecmp
 import glob
+import grp
 import gzip
 import hashlib
 import io
@@ -333,6 +334,10 @@ def cmd_doctor(args):
                        "서버에 문제가 생겨도 아무에게도 알리지 않습니다. 화면을 직접 봐야 합니다"),
                T("fill in [notify] in %s", "%s 의 [notify] 를 채우세요") % ctl.CONF)
     outside(d, cfg)
+    terminal_doctor(d, cfg)
+    d.ok(T("main server power", "메인 서버 전원"), T("can be switched off from the page; it cannot be switched on again there",
+                                             "웹 화면에서 끌 수 있습니다. 끄면 웹 화면으로는 다시 켤 수 없습니다") if cfg.allow_main_power else
+         T("cannot be switched off from the page", "웹 화면에서 끌 수 없게 막혀 있습니다"))
 
     what = T("disk health", "디스크 건강")
     if not shutil.which("smartctl", path="/usr/sbin:/usr/bin:/sbin:/bin"):
@@ -477,8 +482,8 @@ try:
     for folder in ("", ".ssh"):
         for name in sorted(os.listdir(os.path.join(root, folder))):
             path = os.path.join(root, folder, name)
-            if not stat.S_ISREG(os.lstat(path).st_mode) or name.endswith(("-wal", "-shm", "-journal")) \
-                    or not re.match(sys.argv[2], os.path.join(folder, name)):
+            # The name first: files that are not ours to save may come and go at any moment.
+            if not re.match(sys.argv[2], os.path.join(folder, name)) or not stat.S_ISREG(os.lstat(path).st_mode):
                 continue
             if name.endswith(".db"):
                 try:
@@ -768,6 +773,10 @@ def security_view(cfg, key, users):
         value = getattr(cfg, name)
         view["[auth] " + name] = yes(value) if isinstance(value, bool) else " ".join(value) if isinstance(value, list) else str(value)
     view["[power] allow_main_power"] = yes(cfg.allow_main_power)
+    view["[terminal] enabled"] = yes(cfg.terminal_enabled)
+    view["[terminal] external"] = yes(cfg.terminal_external)
+    if cfg.nodes:               # none if the present conf cannot be read
+        view["[main] ssh_port"] = str(cfg.main.ssh_port)
     view["[server] listen, port"] = "%s, %d" % (cfg.listen, cfg.port)
     view["[proxy] trusted"] = " ".join(str(n) for n in cfg.proxy_trusted)
     view["[proxy] public_host"] = " ".join(cfg.proxy_public_host)
@@ -1504,6 +1513,262 @@ def cmd_remove_check(args):
     apply_conf()
 
 
+# ---------------------------------------------------------------- terminal, main-power
+
+def set_value(text, section, key, value):
+    """text of the conf with "key = value" in [section]: changed where it stands, else put below its
+    commented example or the section title. Everything else stays as it is."""
+    lines = text.splitlines(True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    new, inside, title, example, examples = "%s = %s\n" % (key, value), False, None, None, False
+    for i, line in enumerate(lines):
+        header = re.match(r"\[(.+)\]", line)
+        if header:
+            inside = header.group(1) == section
+            if inside:
+                title, examples = i, True
+        elif re.match(r"#\s*\[", line):
+            examples = False                # what follows belongs to an example of another section
+        elif inside:
+            if re.match(r"%s\s*[=:]" % re.escape(key), line, re.I):
+                lines[i] = new
+                return "".join(lines)
+            if examples and example is None and re.match(r"#\s*%s\s*=" % re.escape(key), line):
+                example = i
+    if title is None:
+        return "".join(lines) + "\n[%s]\n%s" % (section, new)
+    lines.insert((title if example is None else example) + 1, new)
+    return "".join(lines)
+
+
+def sshd_settings():
+    """{name: [values]} of this machine's SSH server as "sshd -T" prints them; {} if that does not work."""
+    program = shutil.which("sshd", path="/usr/sbin:/usr/local/sbin:/sbin:/usr/bin")
+    if not program:
+        return {}
+    for extra in ([], ["-C", "user=root,host=localhost,addr=127.0.0.1"]):   # needed by old versions with "Match"
+        rc, text = run([program, "-T"] + extra)
+        if rc == 0:
+            found = {}
+            for line in text.splitlines():
+                name, _, value = line.partition(" ")
+                found.setdefault(name.lower(), []).append(value.strip())
+            return found
+    return {}
+
+
+def listening(port, address="127.0.0.1"):
+    """Does something listen on this port here? Read from the kernel, without connecting: since OpenSSH 9.8 a server
+    shuts out addresses that connect a few times without logging in, and then nobody gets in from here."""
+    wanted = {"%08X" % int.from_bytes(socket.inet_aton(address), sys.byteorder), "00000000", "0" * 32}
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path) as f:
+                for line in f.readlines()[1:]:
+                    fields = line.split()
+                    here, _, number = fields[1].partition(":")
+                    if fields[3] == "0A" and int(number, 16) == port and here in wanted:
+                        return True
+        except OSError:
+            pass
+    return False
+
+
+def own_ssh_port(cfg):
+    """-> (port of this machine's SSH server on 127.0.0.1, does anything listen there)"""
+    ports = [int(p) for p in sshd_settings().get("port", []) if p.isdigit()]
+    for port in sorted(set(ports), key=ports.index) + [cfg.main.ssh_port, 22]:
+        if listening(port):
+            return port, True
+    return (ports or [cfg.main.ssh_port])[0], False
+
+
+def admin_accounts(cfg):
+    """Who is administrator on the page, as far as /etc/group tells. root only if it may log in at all."""
+    names = {"root"}
+    for group in cfg.admin_groups:
+        try:
+            entry = grp.getgrnam(group)
+        except KeyError:
+            continue
+        names.update(entry.gr_mem)
+        names.update(p.pw_name for p in pwd.getpwall() if p.pw_gid == entry.gr_gid)
+    return sorted(names if cfg.allow_root else names - {"root"})
+
+
+def switch(args, section, key, now, texts):
+    """Common part of "terminal" and "main-power". texts(cfg): {on/off: (en, ko)}"""
+    ctl.need_root()
+    cfg = ctl.load()
+    on = args.state == "on"
+    port, answers = own_ssh_port(cfg)
+    if now(cfg) == on and (port == cfg.main.ssh_port or not answers):
+        say("It is %s already. Nothing was changed." % args.state,
+            "이미 %s 있습니다. 바뀐 것은 없습니다." % ("켜져" if on else "꺼져"))
+        return 0
+    en, ko = texts(cfg)[args.state]
+    people = ", ".join(admin_accounts(cfg)) or "-"
+    say(en.replace("@PEOPLE@", people), ko.replace("@PEOPLE@", people))
+    print("")
+    confirm("Switch it %s?" % args.state, "%s까요?" % ("켤" if on else "끌"), args.yes)
+    with ctl.ConfLock():
+        text = set_value(ctl.read_conf(), section, key, "yes" if on else "no")
+        if answers and port != cfg.main.ssh_port:
+            text = set_value(text, "main", "ssh_port", port)
+            print(T("This server's SSH uses port %d; written to [main] ssh_port.",
+                    "이 서버의 SSH는 %d번 포트를 씁니다. [main] ssh_port 에 적었습니다.") % port)
+        ctl.write_conf(text)
+    ctl.reload_services()
+    say("Switched %s." % args.state, "%s습니다." % ("켰" if on else "껐"))
+    return 0
+
+
+def terminal_texts(cfg):
+    if not cfg.proxy_public_host:
+        outside = ("No access from outside is set up. People who come in through a VPN count as inside.",
+                   "외부 접속은 설정돼 있지 않습니다. VPN으로 들어온 사람은 내부 사용자로 봅니다.")
+    elif not cfg.terminal_external:
+        outside = ("From outside ([proxy]) it stays closed. People who come in through a VPN count as inside.",
+                   "외부 접속([proxy])에서는 막혀 있습니다. VPN으로 들어온 사람은 내부 사용자로 봅니다.")
+    elif cfg.proxy_read_only:
+        outside = ("From outside it stays closed as long as [proxy] read_only = yes, although [terminal] external = yes.",
+                   "외부 접속에서는 [proxy] read_only = yes 인 동안 막혀 있습니다([terminal] external = yes 는 이미 켜져 있음).")
+    else:
+        outside = ("IT WILL ALSO BE OPEN FROM OUTSIDE for administrators with a phone code: [terminal] external = yes is set.",
+                   "★ 외부 접속에서도 열립니다(휴대폰 코드로 로그인한 관리자). 설정에 [terminal] external = yes 가 있습니다.")
+    return {
+        "on": ("Browser terminal: administrators get a command line of the main server and every sub node on the page.\n"
+               "  Who: srvmon administrators (now: @PEOPLE@). Each signs in there with their own account and password\n"
+               "       of that machine, and can do there what that account may do. srvmon adds no rights.\n"
+               "  Recorded: who opened a terminal, where, as which account, when and how long. Not what was typed.\n"
+               "  Risk: anybody at an administrator's unlocked screen can use an open terminal. It closes by itself after\n"
+               "        %d minutes without a key press.\n"
+               "  Outside: %s" % (cfg.terminal_idle_minutes, outside[0]),
+               "브라우저 터미널: 관리자가 웹 화면에서 메인 서버와 하부 서버의 명령 창(터미널)을 열 수 있게 됩니다.\n"
+               "  쓸 수 있는 사람: srvmon 관리자 (지금: @PEOPLE@). 그 서버의 자기 계정과 비밀번호로 한 번 더 로그인하고,\n"
+               "       그 계정이 원래 할 수 있는 일만 할 수 있습니다. srvmon이 권한을 더 주지는 않습니다.\n"
+               "  남는 기록: 누가, 언제, 어느 서버를, 어떤 계정으로, 얼마 동안 열었는지. 입력한 내용은 남기지 않습니다.\n"
+               "  위험: 관리자가 화면을 잠그지 않고 자리를 비우면 다른 사람이 열린 터미널을 쓸 수 있습니다.\n"
+               "       %d분 동안 입력이 없으면 저절로 닫힙니다.\n"
+               "  밖에서: %s" % (cfg.terminal_idle_minutes, outside[1])),
+        "off": ("Terminals that are open now are closed at once. Programs running in them may stop.",
+                "지금 열려 있는 터미널도 바로 닫힙니다. 그 안에서 돌던 프로그램은 멈출 수 있습니다.")}
+
+
+def cmd_terminal(args):
+    rc = switch(args, "terminal", "enabled", lambda cfg: cfg.terminal_enabled, terminal_texts)
+    if args.state == "on":
+        cfg = ctl.load()
+        d = Doctor()
+        terminal_doctor(d, cfg)
+        if d.problems:
+            return 1
+    return rc
+
+
+def cmd_main_power(args):
+    return switch(args, "power", "allow_main_power", lambda cfg: cfg.allow_main_power, lambda cfg: {
+        "on": ("Shutdown and restart of this main server from the page.\n"
+               "  Who: srvmon administrators (now: @PEOPLE@), after typing their password again.\n"
+               "  SHUTDOWN CANNOT BE UNDONE FROM THE PAGE: the page goes off together with this server. Somebody then has to\n"
+               "  press the power button, or use its remote management (iDRAC, iLO, IPMI).\n"
+               "  Everything else that runs here stops too, for everybody.",
+               "이 메인 서버를 웹 화면에서 끄거나 다시 시작할 수 있게 됩니다.\n"
+               "  쓸 수 있는 사람: srvmon 관리자 (지금: @PEOPLE@). 누를 때 비밀번호를 한 번 더 입력합니다.\n"
+               "  ★ 한번 끄면 웹 화면으로는 다시 켤 수 없습니다. 이 화면도 서버와 함께 꺼지기 때문입니다. 누군가 전원 버튼을\n"
+               "    직접 누르거나 원격 전원 장치(iDRAC, iLO, IPMI)를 써야 합니다.\n"
+               "  이 서버에서 돌고 있는 다른 사람들의 작업과 서비스도 모두 멈춥니다."),
+        "off": ("This main server can then no longer be shut down or restarted from the page. The sub nodes stay as they are.",
+                "이 메인 서버는 웹 화면에서 끄거나 다시 시작할 수 없게 됩니다. 하부 서버는 그대로입니다.")})
+
+
+def knock(cfg, address, port, hosts_file, alias):
+    """One connection that tries no login, but tells everything the terminal depends on.
+    -> (ways to log in, None) or (None, what went wrong). One only: see listening()."""
+    person = os.environ.get("SUDO_USER", "")
+    try:
+        r = ctl.as_service(cfg, ["ssh", "-F", "/dev/null", "-T", "-p", str(port),
+                                 "-l", person if config.USER_RE.match(person) else "root",
+                                 "-o", "BatchMode=yes", "-o", "PreferredAuthentications=none", "-o", "PubkeyAuthentication=no",
+                                 "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + hosts_file,
+                                 "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no"]
+                           + (["-o", "HostKeyAlias=" + alias] if alias else [])
+                           + ["-o", "ConnectTimeout=%d" % cfg.ssh_timeout, "--", address, "true"], timeout=cfg.ssh_timeout + 10)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    found = re.search(r"Permission denied \(([a-z0-9,@.-]+)\)", r.stderr)
+    if found:
+        return set(found.group(1).split(",")), None
+    if "host key" in r.stderr.lower():
+        return None, "host key"
+    lines = [l for l in r.stderr.splitlines() if l.strip()] or ["?"]
+    return None, "".join(c for c in lines[-1] if c.isprintable())[:200]
+
+
+def knock_here(cfg, port):
+    """knock() at this machine's own SSH server. It must show one of the keys in /etc/ssh that the service can read."""
+    fd, path = tempfile.mkstemp(prefix="srvmon-keys-")
+    try:
+        with os.fdopen(fd, "w") as out:
+            for name in glob.glob("/etc/ssh/ssh_host_*_key.pub"):
+                r = ctl.as_service(cfg, ["cat", name])
+                if r.returncode == 0 and len(r.stdout.split()) > 1:
+                    out.write("srvmon-main %s %s\n" % tuple(r.stdout.split()[:2]))
+        os.chmod(path, 0o644)
+        return knock(cfg, "127.0.0.1", port, path, "srvmon-main")
+    finally:
+        os.unlink(path)
+
+
+def terminal_doctor(d, cfg):
+    """Is the terminal on, and can it reach this machine and ask for a password everywhere?"""
+    what = T("terminal", "터미널")
+    if not cfg.terminal_enabled:
+        d.ok(what, T("off. Switch on: sudo %s terminal on", "꺼짐. 켜기: sudo %s terminal on") % ctl.SELF)
+        return
+    port, answers = own_ssh_port(cfg)
+    if not answers:
+        d.bad(what, T("on, but this server's own SSH does not answer on 127.0.0.1 port %d",
+                      "켜져 있지만 이 서버의 SSH가 127.0.0.1 포트 %d에서 응답하지 않습니다") % port,
+              "sudo systemctl enable --now sshd   (Ubuntu: ssh)")
+        return
+    if port != cfg.main.ssh_port:
+        d.bad(what, T("on, but SSH here uses port %d and the settings say %d", "켜져 있지만 이 서버의 SSH는 %d번 포트인데 설정에는 %d번입니다")
+              % (port, cfg.main.ssh_port), "sudo %s terminal on" % ctl.SELF)
+        return
+    ways, problem = knock_here(cfg, port)
+    if problem == "host key":
+        d.bad(what, T("on, but this server's SSH shows none of the keys in /etc/ssh/ssh_host_*_key.pub that srvmon can read",
+                      "켜져 있지만 이 서버의 SSH가 보여 주는 열쇠가 /etc/ssh/ssh_host_*_key.pub (srvmon이 읽을 수 있는 것)에 없습니다"),
+              "ls -l /etc/ssh/ssh_host_*_key.pub; sudo sshd -T | grep -i hostkey")
+        return
+    if problem:
+        d.bad(what, T("on, but this server's SSH does not accept the connection: %s", "켜져 있지만 이 서버의 SSH가 연결을 받지 않습니다: %s") % problem,
+              T("after failed logins it may refuse for some minutes. Otherwise: sudo journalctl -t sshd -n 20",
+                "로그인에 여러 번 실패한 뒤라면 몇 분 동안 거절할 수 있습니다. 아니라면: sudo journalctl -t sshd -n 20"))
+        return
+    hosts_file = os.path.join(cfg.data_dir, ".ssh", "known_hosts")
+    subs = cfg.nodes[1:]
+    offered = [ways]
+    if subs:
+        with ThreadPoolExecutor(min(16, len(subs))) as pool:
+            offered += [w for w, _ in pool.map(lambda n: knock(cfg, n.address, n.ssh_port, hosts_file, None), subs)]
+    no_password = [n.name for n, w in zip(cfg.nodes, offered) if w is not None and not w & {"password", "keyboard-interactive"}]
+    if no_password:
+        d.hint(what, T("on, but these servers accept SSH keys only, so nobody can sign in there: %s",
+                       "켜져 있지만 다음 서버는 SSH 열쇠로만 로그인을 받아 터미널을 쓸 수 없습니다: %s") % ", ".join(no_password),
+               T("PasswordAuthentication yes in the SSH settings there, if your rules allow it",
+                 "보안 규칙에 어긋나지 않으면 그 서버의 SSH 설정에서 PasswordAuthentication yes"))
+    if cfg.terminal_external:
+        d.hint(what, T("also open from outside (with a phone code, and only if [proxy] read_only = no)",
+                       "외부 접속에서도 열 수 있습니다(휴대폰 코드 필요, [proxy] read_only = no 일 때만)"),
+               T("close it unless it is really needed: external = no under [terminal]", "꼭 필요하지 않으면 [terminal] 의 external = no 로 막으세요"))
+    if not no_password:
+        d.ok(what, T("on for administrators (%s); SSH here answers on port %d", "켜짐. 관리자(%s)만 씁니다. 이 서버의 SSH는 %d번 포트에서 응답합니다")
+             % (", ".join(admin_accounts(cfg)) or "-", port))
+
+
 # ---------------------------------------------------------------- command line
 
 def add_commands(sub, language):
@@ -1535,5 +1800,11 @@ def add_commands(sub, language):
     a.add_argument("--yes", action="store_true", help="add it even if it does not work at the moment")
     a = command("remove-check", "stop watching a service", cmd_remove_check)
     a.add_argument("name", metavar="NAME")
+    a = command("terminal", "command line of the servers on the page, for administrators", cmd_terminal)
+    a.add_argument("state", choices=("on", "off"))
+    a.add_argument("--yes", action="store_true")
+    a = command("main-power", "allow shutdown and restart of this main server from the page", cmd_main_power)
+    a.add_argument("state", choices=("on", "off"))
+    a.add_argument("--yes", action="store_true")
     command("permissions", "used by install.sh: permissions of the web service for this conf", cmd_permissions)
     command("health", "used by install.sh: does the service answer", cmd_health)

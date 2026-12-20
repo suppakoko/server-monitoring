@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__, audit, auth, config, history, notify, power
+from . import __version__, audit, auth, config, history, notify, power, rights, terminal
 
 MAX_BODY = 64 * 1024
 MAX_CONNECTIONS = 256
@@ -158,8 +158,10 @@ class App(object):
         self.throttle = auth.Throttle(cfg.max_failures, cfg.lockout_minutes,
                                       path=os.path.join(cfg.data_dir, "known-addresses.json"))
         self._policy = threading.RLock()        # between "may sign in" and "has a session" no reload fits
+        self.rights = rights.Rights(self.sessions, self._policy, lambda: self.cfg, self.rights_changed)
         self.warnings = auth.PasswordWarnings(os.path.join(cfg.data_dir, "password-warnings.json"),
                                               lambda user: auth.password_day(self.cfg, user))
+        self.terminals = terminal.Terminals(self, log)
         self.static = static_files(static_root)
         self.get_routes = {"/api/nodes": self.nodes, "/api/history": self.get_history,
                            "/api/report": self.report, "/api/jobs": self.jobs, "/api/audit": self.audit,
@@ -168,6 +170,10 @@ class App(object):
 
     def audit_log(self, user, ip, action, target, result):
         audit.log(self.cfg, user, ip, action, target, result)
+
+    def rights_changed(self, user, text):
+        log("%s: %s" % (user, text))
+        self.audit_log(user, "", "rights", "", "ok: " + text)
 
     # -- who is asking
 
@@ -245,6 +251,7 @@ class App(object):
             ended = self.sessions.review(cfg)
         if ended:
             log("the new configuration ended %d session(s)" % len(ended))
+        self.rights.recheck()
 
     # -- sign-in
 
@@ -325,6 +332,8 @@ class App(object):
                 session = found and self.sessions.create(
                     found.name, found.admin, external=who.external, uid=found.uid, groups=found.groups,
                     otp=auth.otp_needed(cfg, who.external))
+                if session:
+                    self.rights.signed_in(found.name)
         except ApiError as e:
             self.audit_log(shown, ip, "login", "", "refused: " + e.code)
             raise
@@ -345,6 +354,7 @@ class App(object):
         return {"user": session.user, "admin": session.admin, "csrf": session.csrf,
                 "site": self.cfg.site, "version": __version__, "contact": self.cfg.contact,
                 "main_name": main.name, "main_address": own if _is_loopback(main.address) else main.address,
+                "terminal": terminal.refusal(self.cfg, session) is None,
                 "external": who.external, "read_only": who.external and self.cfg.proxy_read_only,
                 # Not to the outside: whoever sits there may be the one who knows the password.
                 "password_warning": None if who.external else self.warnings.get(session.user)}
@@ -406,6 +416,8 @@ class App(object):
                 "proxy": {"on": bool(cfg.proxy_trusted), "public_host": cfg.proxy_public_host,
                           "trusted": [str(n) for n in cfg.proxy_trusted],
                           "client_ip_header": cfg.proxy_client_ip_header, "read_only": cfg.proxy_read_only},
+                "terminal": {"enabled": cfg.terminal_enabled, "idle_minutes": cfg.terminal_idle_minutes,
+                             "max_hours": cfg.terminal_max_hours, "external": cfg.terminal_external},
                 "totp": cfg.totp, "metrics": bool(cfg.metrics_token), "checks": len(cfg.checks),
                 "allow_main_power": cfg.allow_main_power, "session_minutes": cfg.session_minutes}
 
@@ -532,6 +544,30 @@ class App(object):
         self.audit_log(session.user, ip, action, target, ("ok: " if ok else "failed: ") + message)
         return {"ok": ok, "message": message}
 
+    @contextlib.contextmanager
+    def terminal_refusals(self):
+        try:
+            yield
+        except terminal.Refused as e:
+            raise ApiError(e.status, e.code, e.message, (("Retry-After", str(e.wait)),) if e.wait else ())
+
+    def open_terminal(self, session, body, ip):
+        """A ticket; the terminal itself starts with the WebSocket that brings it."""
+        name, login = body.get("node"), body.get("login")
+        node = self.cfg.node(name) if isinstance(name, str) else None
+        login = session.user if login in (None, "") else login
+        known = node is None or node.role != "main" or (isinstance(login, str) and _account_exists(login))
+        # What was typed as a name may be a password, so it is not written down.
+        target = "%s%s" % (node.name if node else "", "" if known else " (unknown account)")
+        with self.refusals_logged(session, ip, "terminal open", target), self.terminal_refusals():
+            problem = terminal.refusal(self.cfg, session)
+            if problem:
+                raise problem
+            self.rights.refresh(session.user, wait=3)       # still an administrator, still not locked?
+            if self.sessions.peek(session.sid, session.external) is not session:
+                raise ApiError(401, "unauthorized", "Please sign in.")
+            return {"ticket": self.terminals.offer(session, ip, node or self.node(name), login, known)}
+
     def power(self, session, body, ip, external=False):
         action, names = body.get("action"), body.get("nodes")
         shown = action if action in power.ACTIONS else "invalid action"
@@ -599,6 +635,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "srvmon"
     sys_version = ""
     _replied = False
+    _after = None
     who = None
 
     # -- replies
@@ -636,7 +673,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def handle_one_request(self):
-        self._replied, self.who = False, None       # nothing is carried over from the previous request
+        self._replied, self._after, self.who = False, None, None       # nothing is carried over from the previous request
         proxy = self.server.app.is_proxy(self.client_address[0])
         self.server.set_deadline(self.connection, PROXY_IDLE_SECONDS if proxy else REQUEST_SECONDS)
         BaseHTTPRequestHandler.handle_one_request(self)
@@ -698,6 +735,8 @@ class Handler(BaseHTTPRequestHandler):
             with app.slot(self.who):
                 self.close_connection = keep
                 handler()
+            if self._after:                 # a terminal: it may take hours, so it is in no limit for requests
+                self._after()
         except ApiError as e:
             self.reply_json(e.status, e.body, e.headers)
         except (OSError, ssl.SSLError):
@@ -738,6 +777,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.static(url.path)
         session = self.session()
         self.server.set_deadline(self.connection, None)
+        if url.path == "/api/terminal/ws":
+            return self.terminal_socket(session)
         if url.path == "/api/me":
             return self.reply_json(200, app.me(session, self.who))
         route = app.get_routes.get(url.path)
@@ -747,6 +788,44 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 5 and parts[2] == "nodes" and parts[4] == "processes":
             return self.reply_json(200, app.processes(unquote(parts[3])))
         raise ApiError(404, "not_found", "Not found.")
+
+    def terminal_socket(self, session):
+        """Take the connection over for a terminal. It has no CSRF token, so the Origin header is what
+        keeps other sites out; browsers always send it here. The ticket then comes as the first message."""
+        app = self.server.app
+        if len(self.headers.get_all("Origin") or []) != 1:
+            raise ApiError(403, "bad_origin", "Request without an Origin header refused.")
+        if not self.who.external:           # else it was compared in App.identify
+            self.check_inside_origin()
+        with app.refusals_logged(session, self.who.ip, "terminal open", ""), app.terminal_refusals():
+            problem = terminal.refusal(app.cfg, session)
+            if problem:
+                raise problem
+        with app.terminal_refusals():
+            if self.command != "GET" or self.request_version != "HTTP/1.1":
+                raise ApiError(400, "bad_request", "This address is for the terminal page only.")
+            accept = terminal.accept_key(self.headers)
+        self.close_connection = self._replied = True
+        self.send_response(101)
+        for name, value in (("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", accept)):
+            self.send_header(name, value)
+        self.end_headers()
+        self.connection.settimeout(0)
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)     # so that Ctrl+C soon shows
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            early = self.rfile.peek(1)      # what was read together with the request
+        except (ssl.SSLWantReadError, BlockingIOError):
+            early = b""
+        channel = terminal.Channel(self.connection, early)
+        try:
+            found = app.terminals.first_message(channel, session)
+        except terminal.Closed as e:
+            if e.code:
+                channel.finish("error", e.code)
+            return
+        self._after = lambda: (self.server.detach(self.connection, self.client_address[0]),
+                               app.terminals.run(channel, found))
 
     def static(self, path):
         entry = self.server.app.static.get(path)
@@ -825,6 +904,8 @@ class Handler(BaseHTTPRequestHandler):
         app.check_writable(session, self.who, path, ip)     # everything but logout, also routes added later
         if path == "/api/power":
             return self.reply_json(200, app.power(session, body, ip, self.who.external))
+        if path == "/api/terminal":
+            return self.reply_json(200, app.open_terminal(session, body, ip))
         if path == "/api/maintenance":
             return self.reply_json(200, app.maintenance(session, body, ip))
         if path == "/api/notify/test":
@@ -873,6 +954,7 @@ class Server(object):
         self._deadlines = {}        # socket -> monotonic time; one total per phase beats slow-drip clients
         self._sources = {}
         self._active = 0
+        self._detached = set()      # sockets of open terminals: these have their own, much lower limit
         self._stop = threading.Event()
 
     def set_deadline(self, sock, seconds):
@@ -926,6 +1008,12 @@ class Server(object):
                 self._release(source)
         self.sock.close()
 
+    def detach(self, sock, ip):
+        """Do not count this connection any more: terminals must not use up the places of the pages."""
+        self._release(auth.ip_key(ip))
+        with self._lock:
+            self._detached.add(sock)
+
     def _release(self, source):
         with self._lock:
             self._active -= 1
@@ -955,13 +1043,17 @@ class Server(object):
         except Exception as e:
             log("connection error: %s" % type(e).__name__)
         finally:
+            with self._lock:
+                counted = current not in self._detached
+                self._detached.discard(current)
             for sock in (conn, current):
                 self.set_deadline(sock, None)
                 try:
                     sock.close()
                 except OSError:
                     pass
-            self._release(source)
+            if counted:
+                self._release(source)
 
     @staticmethod
     def _linger(sock):
@@ -1057,20 +1149,24 @@ def main(cfg):
     server = Server(cfg, App(cfg, poller, store, jobs.list_jobs, events=book, checks=watcher, notifier=notifier))
     reloader = Reloader(cfg, server, [poller, watcher, book, notifier])
     for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: server.stop())
+        signal.signal(sig, lambda *_: (server.app.terminals.stop(), server.stop()))
     signal.signal(signal.SIGHUP, lambda *_: reloader.wanted.append(1))
     notifier.start()
     watcher.start()
     poller.start()
+    server.app.rights.start()
     threading.Thread(target=reloader.run, name="srvmon-reload", daemon=True).start()
     log("listening on https://%s:%d" % (cfg.listen, server.port))
     warn_if_exposed(cfg)
     try:
         server.serve_forever()
     finally:
-        notifier.stop()         # first: if systemd loses patience below, the queue is already safe
+        server.app.rights.stop()
+        server.app.terminals.stop()     # if it was not a signal
+        notifier.stop()         # early: if systemd loses patience below, the queue is already safe
         poller.stop()
         watcher.stop()
         book.close()
         store.close()
+        server.app.terminals.wait(3)
     return 0

@@ -11,7 +11,7 @@ function lockReason(n, a) {
   if (p === 'on' && a === 'on') return { text: L('이미 켜져 있습니다', 'it is already on') };
   if (p === 'off' && a !== 'on') return { text: L('이미 꺼져 있습니다', 'it is already off') };
   if (can(n, a)) return null;
-  if (isMain(n)) return a === 'shutdown' || a === 'reboot' ? { text: L('메인 서버를 끄면 이 화면도 꺼지므로 막아 두었습니다', 'blocked, because this page goes down with the main server'), tech: L('설정 파일의 allow_main_power 가 no 로 되어 있습니다.', 'allow_main_power is set to no in the settings file.') }
+  if (isMain(n)) return a === 'shutdown' || a === 'reboot' ? { text: L('메인 서버를 끄면 이 화면도 꺼지므로 막아 두었습니다', 'blocked, because this page goes down with the main server'), tech: L('허용하려면 메인 서버의 터미널에서 실행하세요: ', 'To allow it, run this in a terminal on the main server: ') + CTL + 'main-power on' }
     : { text: L('메인 서버는 이 화면이 돌아가는 서버라 여기서 할 수 없습니다', 'not possible here, because this page runs on the main server') };
   if (a === 'shutdown' || a === 'reboot') return { text: L('원격 종료가 허용되지 않은 서버입니다. 담당자에게 설정을 요청하세요', 'remote shutdown is not allowed for this server; ask the person in charge to set it up') };
   return { text: a === 'on' ? L('원격으로 켤 준비가 안 되어 있습니다. 서버 앞에서 전원 버튼을 쓰거나 담당자에게 설정을 요청하세요', 'not prepared for switching on remotely; use the power button on the server or ask for it to be set up')
@@ -75,7 +75,7 @@ function actionPanel(sel, hidden) {
       h('p', { class: 'say', role: 'status' }, h('b', null, names(sel)), L(` ${sel.length}대를 골랐습니다.`, ` (${sel.length} chosen)`), ' ', !single() && button(L('고르기 취소', 'Clear'), () => { state.selected.clear(); render(); }, 'link')),
       hidden.length > 0 && notice('warn', L(`지금 목록에 안 보이는 서버도 골라져 있습니다: ${hidden.map(label).join(', ')}`, `Servers not visible in the list are chosen too: ${hidden.map(label).join(', ')}`)),
       unknown.length > 0 && notice('warn', L(`${names(unknown)}: 지금 켜져 있는지 모릅니다. 먼저 전원 상태를 확인하세요.`, `${names(unknown)}: it is not known whether the power is on. Check the power state first.`)),
-      h('p', { class: 'actions' }, button(state.pwChecking ? L('확인하는 중…', 'Checking…') : t('a_status'), () => checkPower(sel), unknown.length ? 'primary' : null, { disabled: state.pwChecking || readOnly() }), maintButtons(sel)),
+      h('p', { class: 'actions' }, button(state.pwChecking ? L('확인하는 중…', 'Checking…') : t('a_status'), () => checkPower(sel), unknown.length ? 'primary' : null, { disabled: state.pwChecking || readOnly() }), sel.length === 1 && terminalLink(sel[0]), maintButtons(sel)), sel.length === 1 && terminalHint(sel),
       canAct() && knowsMaintenance() && sel.some((n) => !n.maintenance) && h('p', { class: 'muted small' }, L('일부러 끄는 것이라면 먼저 점검 중으로 표시하세요. 그동안 문제 알림을 보내지 않습니다.', 'If you switch it off on purpose, mark it as under maintenance first. No problem notifications are sent meanwhile.')),
       ['on', 'shutdown', 'reboot'].map(row),
       fold('forced', L('마지막 수단: 강제로 끄기', 'Last resort: forcing it off'), h('p', null, L('일반 종료나 재시작을 해 보고 충분히 기다렸는데도 안 될 때만 쓰세요.', 'Only after a normal shutdown or restart has failed and you have waited long enough.')), FORCED.map(row))]);
@@ -166,7 +166,7 @@ function powerDialog(action, sel) {
   modal.open(h('form', { class: forced ? 'forced' : null, onsubmit: submit },
     h('h2', null, (forced ? '⚠ ' : '') + L(`${names(targets)} — ${t('a_' + action)}`, `${t('a_' + action)} — ${names(targets)}`)),
     h('p', null, EXPLAIN[action]()),
-    main && h('div', { class: 'stop' }, h('b', null, L('메인 서버가 들어 있습니다', 'This includes the main server')), h('p', null, action === 'reboot' ? L('다시 켜질 때까지 이 화면과 다른 서버 관리가 모두 멈춥니다.', 'This page and the control of all other servers stop until it is back.') : L('이 화면도 함께 꺼지고, 여기서는 다시 켤 수 없습니다. 누군가 서버 앞에 가서 직접 켜야 할 수 있습니다.', 'This page goes down with it and cannot switch it on again. Somebody may have to go to the server and press the power button.'))),
+    main && h('div', { class: 'stop' }, ...mainWarning(action, main, raid.includes(main))),
     raid.length > 0 && h('div', { class: 'stop' }, h('b', null, L(`멈추세요: ${names(raid)}의 디스크에 문제가 있습니다`, `Stop: the disks of ${names(raid)} are not healthy`)), h('p', null, raid.some(badDisk) ? L('지금 끄거나 재시작하면 다시 켜지지 않거나 자료를 잃을 수 있습니다. 먼저 자료를 복사하고 디스크를 교체하세요.', 'If you switch it off or restart it now, it may not come back, or data may be lost. Copy the data and replace the disk first.') : L('디스크를 복구하는 중입니다. 끝날 때까지 기다리는 것이 안전합니다.', 'A disk is being rebuilt. It is safer to wait until that is finished.')), tick(L('위험을 알고 있고, 자료를 따로 복사해 두었습니다.', 'I know the risk and have copied the data elsewhere.'))),
     alive.length > 0 && h('div', { class: 'stop' }, h('b', null, L(`${names(alive)}: 정상으로 응답합니다. 강제로 끌 필요가 없습니다.`, `${names(alive)}: answering normally. There is no need to force anything.`)), h('p', { class: 'actions' }, button(action === 'off' ? L('일반 종료로 바꾸기', 'Use a normal shutdown instead') : L('일반 재시작으로 바꾸기', 'Use a normal restart instead'), () => powerDialog(action === 'off' ? 'shutdown' : 'reboot', alive), 'primary')), tick(L('그래도 강제로 해야 하는 이유가 있습니다.', 'I still have a reason to force it.'))),
     unsure.length > 0 && notice('warn', L(`${names(unsure)}: 지금 켜져 있는지 확인되지 않았습니다.`, `${names(unsure)}: it is not confirmed whether the power is on.`)),
@@ -177,6 +177,14 @@ function powerDialog(action, sel) {
     h('label', { for: 'pw-again' }, L(`본인 확인: ${state.me.user} 계정의 비밀번호`, `Confirm it is you: password of ${state.me.user}`)), pw, codeRow, msg,
     h('div', { class: 'buttons' }, no, yes)));
   if (harm) affected(targets).then((x) => { info = x; draw(); check(); }); else { info = { jobs: null, procs: {} }; people.replaceChildren(...targets.map((n) => h('li', null, h('div', { class: 'target-head' }, h('b', null, label(n)), h('span', null, powerWord(n)))))); }
+}
+/* Switching off the main server from a page that runs on it: the one step here that nobody can take back from this page. */
+function mainWarning(action, main, sick) {
+  const all = L('이 화면과 메인 서버에서 도는 모든 서비스(홈페이지, 데이터베이스, 함께 쓰는 저장 공간 등)가 멈춥니다. 그동안 다른 서버도 여기서 관리할 수 없습니다.', 'These pages and every service on the main server (websites, databases, shared storage …) stop. Meanwhile the other servers cannot be controlled from here either.');
+  if (action === 'reboot') return [h('b', null, L('메인 서버를 재시작합니다', 'This restarts the main server')), h('p', null, all), h('p', null, L('보통 몇 분 뒤 저절로 다시 켜집니다. 이 화면을 열어 두면 다시 연결될 때 알려 드립니다. 다시 로그인해야 합니다.', 'It normally comes back by itself after a few minutes. Keep this page open and it tells you when it is back. You will have to sign in again.'))];
+  return [h('b', null, L('메인 서버를 끕니다. 여기서는 다시 켤 수 없습니다!', 'This switches the main server off. It can NOT be switched on again from here!')), h('p', null, all),
+    h('p', null, L('이 화면도 꺼지므로, 누군가 서버 앞에 가서 전원 버튼을 누르거나 서버의 원격 전원 장치를 따로 써야 다시 켜집니다.', 'These pages go off too. Somebody has to press the power button on the machine, or use its remote power unit separately, to switch it on.')),
+    !sick && h('p', null, h('b', null, L('끄는 것이 목적이 아니라면 재시작을 쓰세요.', 'If you do not really need it off, restart it instead.'))), !sick && !lockReason(main, 'reboot') && h('p', { class: 'actions' }, button(L('재시작으로 바꾸기 (권장)', 'Restart instead (recommended)'), () => powerDialog('reboot', [main]), 'primary'))];
 }
 /* Did a refused command leave the server untouched? Only a message that proves it counts. */
 function outcomeOf(message) {

@@ -22,6 +22,8 @@ Restart=always
 RestartSec=5
 TimeoutStopSec=20
 UMask=0077
+# Passwords pass through this process: no memory dump of it on disk.
+LimitCORE=0
 
 # What PAM modules need (read /etc/shadow, faillock files, audit, change user), CAP_KILL for
 # stopping processes. Shutdown needs none: systemd does it when root asks.

@@ -217,7 +217,7 @@ const channelName = (c) => (CHANNEL[c] ? CHANNEL[c]() : c);
 function settingsTab() {
   const r = resource('settings', '/api/settings', 20), d = r.data, intro = h('div', { class: 'intro', key: 'intro' }, h('h1', null, L('설정 보기', 'Settings')), h('p', { class: 'muted' }, L('지금 어떻게 설정되어 있는지 보여 줍니다. 바꾸는 일은 이 화면이 아니라 메인 서버의 설정 파일에서 합니다. 항목마다 방법이 적혀 있습니다.', 'Shows the present settings. They are changed in the settings file on the main server, not here; each part says how.')));
   if (!d) return [intro, r.error ? (r.error.status === 404 ? notice('info', L('서버 프로그램이 예전 버전이라 이 화면을 쓸 수 없습니다.', 'The server program is an older version and does not have this page.')) : notice('bad', errorText(r.error))) : empty(t('loading'))];
-  return [intro, r.error && notice('bad', errorText(r.error)), notifySetting(d), outsideSetting(d), otpSetting(d), metricsSetting(d), versionSetting(d)];
+  return [intro, r.error && notice('bad', errorText(r.error)), notifySetting(d), outsideSetting(d), otpSetting(d), terminalSetting(d), metricsSetting(d), versionSetting(d)];
 }
 const how = (key, ...body) => fold('how-' + key, L('바꾸는 방법', 'How to change it'), ...body);
 function notifySetting(d) {
@@ -250,6 +250,19 @@ function otpSetting(d) {
   return card('set-otp', L('2단계 로그인', 'Two-step sign-in'), h('p', { class: 'say' }, words[d.totp] || L('알 수 없습니다.', 'Not known.')),
     how('otp', h('ol', { class: 'bullets' }, h('li', null, L('메인 서버에서 사람마다 한 번씩 등록합니다. 나온 글자를 그 사람의 휴대전화 앱(Google Authenticator 등)에 넣습니다:', 'On the main server, set it up once for each person and enter what it shows into an authenticator app on that person\'s phone:'), codeBox(CTL + 'totp add ' + state.me.user)), h('li', null, L('설정 파일에서 켭니다. 등록하지 않은 사람은 외부에서 로그인할 수 없게 됩니다:', 'Switch it on in the settings file. People without it can no longer sign in from outside:'), codeBox('[auth]\ntotp = external'), h('p', null, L('매번 물으려면 always 라고 적습니다. 저장한 뒤 이 명령을 실행하세요. 모두 한 번 로그아웃됩니다:', 'Write always to ask every time. Save it and run this; everybody is signed out once:')), codeBox(CTL + 'restart')))));
 }
+/* A terminal in the browser, in a new tab. Only where the server says that this session may open one. */
+const canTerminal = () => isAdmin() && !!state.me.terminal;
+const terminalLink = (n) => canTerminal() && h('a', { class: 'button', href: 'terminal.html#' + encodeURIComponent(n.name), target: '_blank', rel: 'noopener' }, L('터미널 열기 ↗', 'Open a terminal ↗'));
+const terminalHint = (ns) => canTerminal() && ns.some((n) => n.state !== 'up') && h('p', { class: 'muted small' }, L('응답이 없는 서버에는 터미널이 연결되지 않을 수 있습니다. 그래도 값만 늦게 오는 것이라면 열릴 수 있으니, 강제로 끄기 전에 한번 해 보세요.', 'A terminal may not connect to a server that does not answer. It can still work if only its values are late, so try it before forcing the power off.'));
+function terminalSetting(d) {
+  if (!('terminal' in state.me)) return null;
+  const x = d.terminal || {}, on = known(x.enabled) ? x.enabled : state.me.terminal;
+  return card('set-terminal', L('브라우저 터미널', 'Terminal in the browser'), h('p', { class: 'say' }, on ? L('켜져 있습니다. 관리자는 서버마다 [터미널 열기]로 명령을 입력할 수 있습니다.', 'On. Administrators can type commands on each server with "Open a terminal".') : L('꺼져 있습니다. 켜면 관리자가 이 화면에서 바로 서버에 접속해 명령을 입력할 수 있습니다.', 'Off. When it is on, administrators can connect to a server from here and type commands.')),
+    on && !state.me.terminal && h('p', null, L('지금 이 접속에서는 쓸 수 없습니다(외부 접속).', 'Not available in this session (connected from outside).')),
+    on && known(x.idle_minutes) && h('p', null, L(`${x.idle_minutes}분 동안 쓰지 않거나, 연 지 ${x.max_hours}시간이 지나면 저절로 끊깁니다.`, `Closes after ${x.idle_minutes} minutes without use, or ${x.max_hours} hours after it was opened.`)),
+    h('p', { class: 'muted small' }, L('새 권한이 생기는 것은 아닙니다. 접속할 서버의 본인 계정과 비밀번호를 그때마다 입력합니다. 언제 열고 닫았는지만 활동 기록에 남고, 입력한 내용은 남지 않습니다.', 'It gives nobody new rights: each time you enter your own account and password of that server. Only opening and closing is recorded, never what you type.')),
+    how('terminal', h('p', null, on ? L('끄려면 메인 서버의 터미널에서 이 명령을 실행하세요:', 'To switch it off, run this in a terminal on the main server:') : L('켜려면 메인 서버의 터미널에서 이 명령을 실행하세요:', 'To switch it on, run this in a terminal on the main server:')), codeBox(CTL + 'terminal ' + (on ? 'off' : 'on')), h('p', { class: 'muted small' }, L('외부 접속에서는 켜도 쓸 수 없습니다. 꼭 필요하면 설정 파일의 [terminal] 설명을 보세요.', 'Even then it does not work from outside. If you must have that, see the notes under [terminal] in the settings file.'))));
+}
 function metricsSetting(d) {
   const on = d.metrics;
   return card('set-metrics', L('다른 감시 프로그램과 연결 (Prometheus)', 'Connection to other monitoring (Prometheus)'), h('p', { class: 'say' }, on ? L('켜져 있습니다.', 'On.') : L('꺼져 있습니다. Prometheus나 Grafana를 쓰지 않으면 그대로 두세요.', 'Off. Leave it so unless you use Prometheus or Grafana.')),
@@ -258,5 +271,6 @@ function metricsSetting(d) {
 function versionSetting(d) {
   return card('set-version', L('버전과 그 밖의 설정', 'Version and other settings'), facts([[L('이 프로그램', 'This program'), d.version || state.me.version], ['Python', d.python],
     known(d.session_minutes) && [L('로그인이 유지되는 시간', 'Sign-in lasts'), duration(d.session_minutes * 60)], known(d.allow_main_power) && [L('메인 서버를 화면에서 끄기', 'Switching the main server off from here'), d.allow_main_power ? L('허용됨', 'allowed') : L('막아 둠 (권장)', 'blocked (recommended)')]]),
+    known(d.allow_main_power) && !d.allow_main_power && h('p', { class: 'muted small' }, L('메인 서버의 종료·재시작도 화면에서 하려면: ', 'To shut down or restart the main server from here too: '), h('span', { class: 'mono' }, CTL + 'main-power on')),
     how('version', h('p', null, L('새 버전으로 올리기 (설정과 기록은 그대로 남습니다):', 'Update to a new version (settings and records are kept):')), codeBox(CTL + 'update --pull'), h('p', null, L('설치와 설정에 이상이 없는지 점검하기:', 'Check that the installation and settings are sound:')), codeBox(CTL + 'doctor')));
 }

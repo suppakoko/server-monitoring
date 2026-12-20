@@ -91,6 +91,7 @@ def ssh_argv(cfg, node):
         "ConnectTimeout=%d" % max(1, min(5, cfg.ssh_timeout)),
         "StrictHostKeyChecking=yes",
         "UserKnownHostsFile=%s" % os.path.join(_ssh_dir(cfg), "known_hosts"),
+        "CheckHostIP=no",       # before OpenSSH 8.5 it adds lines to known_hosts that nobody has approved
         "IdentitiesOnly=yes",
         "ServerAliveInterval=5",
         "ServerAliveCountMax=2",

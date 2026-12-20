@@ -339,7 +339,7 @@ const track = {
   waiting(name) { const x = this.get(name); return !!x && x.phase === 'wait'; },
   start(name, action, sure) {
     const n = nodes().find((x) => x.name === name);
-    this.all[name] = { action, sure, at: serverNow(), phase: 'wait', boot: n ? bootTime(n) : null };
+    this.all[name] = { action, sure, at: serverNow(), real: Date.now() / 1000, phase: 'wait', boot: n ? bootTime(n) : null };
     delete state.checked[name]; this.save();
   },
   clear(name) { delete this.all[name]; this.save(); },

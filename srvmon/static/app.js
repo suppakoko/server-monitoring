@@ -6,13 +6,13 @@ const ACTIONS = ['on', 'shutdown', 'reboot', 'off', 'reset'];
 const FORCED = ['off', 'reset'];
 
 const state = {
-  booted: false, me: null, site: prefs.get('site', ''), loginMsg: null, loginBusy: false, otp: false, pastAll: false, testing: false, tested: null,
+  booted: false, me: null, site: prefs.get('site', ''), loginMsg: null, loginBusy: false, otp: false, pastAll: false, testing: false, tested: null, back: false,
   tab: 'home', open: null, menu: null,
   snap: null, snapAt: null, failing: null, checked: {},
   filter: '', show: 'all', view: prefs.get('home_view', 'cards'),
   histRange: '24h', histPicked: false, procFilter: '', procSystem: false, procAll: false,
   jobFilter: '', usageRange: 'this_month', noMonths: false, auditAll: false, auditDay: '',
-  pwFilter: '', pwGroup: '', selected: new Set(), override: new Set(), pwChecking: false, pwError: null,
+  pwFilter: '', pwGroup: '', selected: new Set(), override: new Set(), pwChecking: false, pwError: null, meAt: 0, lostRights: false,
 };
 
 /* ---------- server access ---------- */
@@ -50,6 +50,7 @@ async function api(path, body, opts) {
     const me = await api('/api/me');
     if (me.csrf !== state.me.csrf) { state.me = me; return api(path, body, Object.assign({}, opts, { retried: true })); }
   }
+  if (code === 'forbidden' && isAdmin() && path !== '/api/me') checkRights(body !== undefined);
   throw new ApiError(code, res.status, data && data.message);
 }
 function rememberSite(site) { state.site = site; prefs.set('site', site); }
@@ -73,11 +74,32 @@ const reload = (key) => { if (resources[key] && !resources[key].busy) { loadReso
 function clearResources() { for (const k of Object.keys(resources)) delete resources[k]; }
 
 /* ---------- session and polling ---------- */
+/* Rights can be taken away while somebody is signed in. Then the page goes on as that of an ordinary user and says why. */
+async function checkRights(refused) {
+  const before = state.me;
+  state.meAt = Date.now();
+  let me;
+  try { me = await api('/api/me'); } catch (e) { return; }
+  if (!state.me || state.me !== before || me.user !== before.user) return;
+  state.me = Object.assign({}, before, me);
+  if (before.admin && !me.admin) {
+    state.lostRights = refused ? 'refused' : 'lost'; state.menu = null; state.pwError = null; state.tested = null; state.checked = {};
+    state.selected.clear(); state.override.clear();
+    clearResources(); modal.close(true);
+    history.replaceState(null, '', '#' + (ADMIN_TABS.concat('settings').includes(state.tab) ? 'home' : state.tab));      // also closes the server's own window, which would hide the notice
+    readHash(); window.scrollTo(0, 0);
+    poll();
+  }
+  render();
+}
+const rightsNotice = () => state.lostRights && h('div', { class: 'notice info', role: 'status', key: 'rights' }, h('p', null, h('b', null, L('관리자 권한이 해제되었습니다. ', 'Your administrator rights were removed. ')), state.lostRights === 'refused' && L('방금 누른 일은 실행되지 않았습니다. ', 'What you just asked for was not done. '), L('서버 상태는 계속 볼 수 있습니다. 전원 관리, 터미널, 설정처럼 관리자만 쓰는 메뉴는 이제 보이지 않습니다. 잘못된 것 같으면 이 서버를 관리하는 사람에게 물어보세요.', 'You can still look at the servers. What only administrators use, such as power, terminals and settings, is no longer shown. If this seems wrong, ask the person who manages the servers.')),
+  h('p', { class: 'actions' }, button(L('알겠습니다', 'OK'), () => { state.lostRights = false; render(); })));
 let pollTimer = null, polling = false;
 async function poll() {
   clearTimeout(pollTimer);
   if (polling || !state.me || document.hidden) return;
   polling = true;
+  if (isAdmin() && Date.now() - state.meAt > 60000) checkRights();
   const me = state.me;
   try {
     const snap = await api('/api/nodes');
@@ -104,8 +126,8 @@ function signedOut(message) {
   clearTimeout(pollTimer);
   const main = nodes().find(isMain);
   if (message && isAdmin() && state.tab === 'add') message = L('로그인이 풀렸습니다. 다시 로그인하면 서버 추가 화면으로 돌아갑니다.', 'You were signed out. Sign in again to return to the Add a server page.');
-  else if (message && main && track.waiting(main.name)) message = L('메인 서버가 다시 시작되어 로그인이 풀렸습니다. 다시 로그인하세요.', 'The main server was restarted, so you were signed out. Please sign in again.');
-  Object.assign(state, { me: null, snap: null, failing: null, loginMsg: message || null, menu: null, pwError: null, checked: {}, otp: false, tested: null });
+  else if (message && main && track.waiting(main.name)) { message = L('메인 서버가 다시 켜져 연결되었습니다. 다시 로그인하세요.', 'The main server is back. Please sign in again.'); state.back = true; $('live').textContent = message; }
+  Object.assign(state, { me: null, snap: null, failing: null, loginMsg: message || null, menu: null, pwError: null, checked: {}, otp: false, tested: null, lostRights: false });
   state.selected.clear(); state.override.clear();
   clearResources();
   modal.close(true);
@@ -117,7 +139,7 @@ async function signIn(form) {
   const otp = state.otp ? form.otp.value.replace(/\s/g, '') : null;
   if (!username || !password) { state.otp = false; state.loginMsg = t('enterBoth'); render(); return; }
   if (state.otp && !/^\d{6}$/.test(otp)) { state.loginMsg = L('숫자 6자리를 모두 입력하세요.', 'Enter all 6 digits.'); render(); form.otp.focus(); return; }
-  state.loginBusy = true; state.loginMsg = null; render();
+  state.loginBusy = true; state.loginMsg = null; state.back = false; render();
   try {
     const me = await api('/api/login', otp ? { username, password, otp } : { username, password }, { quiet: true, timeout: 40000 });
     form.password.value = '';
@@ -201,15 +223,19 @@ function matcher(text) {
 /* ---------- frame ---------- */
 function render() {
   if (!state.booted) return;
-  document.title = state.site || t('appName');
+  document.title = (state.back ? L('✓ 다시 연결됨 — ', '✓ Back — ') : '') + (state.site || t('appName'));
   if (!state.me) { patch($('app'), loginPage()); return; }
   const page = { home: homeTab, jobs: jobsTab, problems: problemsTab, usage: usageTab, power: powerTab, history: historyTab, add: addTab, help: helpTab, settings: settingsTab }[state.tab];
-  patch($('app'), header(), h('main', { key: 'main-' + state.tab, class: state.failing ? 'stale' : null }, outsideNotice(), state.failing && staleNotice(), page()));
+  patch($('app'), header(), h('main', { key: 'main-' + state.tab, class: state.failing ? 'stale' : null }, outsideNotice(), rightsNotice(), state.failing && staleNotice(), page()));
   renderDrawer();
 }
 function staleNotice() {
   const main = nodes().find(isMain);
-  if (main && track.waiting(main.name)) return notice('info', L('메인 서버에 전원 명령을 보낸 뒤라 화면 연결이 끊겼습니다. 메인 서버가 다시 켜지면 자동으로 이어집니다.', 'The connection dropped because the main server was sent a power command. The page continues when it is back.'));
+  if (main && track.waiting(main.name)) {
+    const x = track.get(main.name), min = Math.max(1, Math.ceil((Date.now() / 1000 - x.real) / 60)), off = x.action === 'shutdown' || x.action === 'off';
+    return off ? notice('warn', L(`메인 서버에 끄라는 명령을 보냈고, 지금 연결이 끊겼습니다(${min}분째). 여기서는 다시 켤 수 없습니다. 서버 앞에서 전원 버튼을 누르거나 원격 전원 장치를 쓰세요. 다시 연결되면 알려 드립니다.`, `The main server was told to switch off and the connection is gone (minute ${min}). It cannot be switched on from here: press its power button or use its remote power unit. You will be told when it is back.`))
+      : notice(min > 10 ? 'warn' : 'info', L(`메인 서버가 다시 시작하는 중입니다(${min}분째). 이 화면을 열어 두세요. 다시 연결되면 알려 드립니다.`, `The main server is restarting (minute ${min}). Keep this page open. You will be told when it is back.`), min > 10 && L(' 평소보다 오래 걸립니다. 서버 앞의 화면을 확인해 보세요.', ' This takes longer than usual. Look at the screen of the machine itself.'));
+  }
   return notice('bad', state.snapAt ? t('staleBanner', { t: clock(state.snapAt, 'time') }) : errorText(state.failing));
 }
 const waiting = () => (state.failing ? null : empty(t('loading')));
@@ -234,7 +260,7 @@ function loginPage() {
       h('h1', null, state.site || t('appName')),
       state.otp && otpStep(),
       h('div', { class: 'first-step', key: 'first-step', hidden: state.otp }, h('p', { class: 'muted' }, t('loginIntro')),
-      !state.otp && state.loginMsg && notice('bad', state.loginMsg),
+      !state.otp && state.loginMsg && notice(state.back ? 'ok' : 'bad', state.loginMsg),
       h('label', { for: 'username' }, t('userId')),
       h('input', { key: 'username', id: 'username', name: 'username', autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false' }),
       h('label', { for: 'password' }, t('password')),

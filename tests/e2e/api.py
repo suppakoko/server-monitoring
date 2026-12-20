@@ -230,6 +230,11 @@ def phase_main_power():
     check("main node shutdown accepted when the conf allows it", r["ok"] is True, r)
 
 
+def phase_main_power_off():
+    r = result_of(signed_in().power("shutdown", [MAIN], PW["alice"], confirm=MAIN))
+    check("and refused after main-power off", r["ok"] is not True, r)
+
+
 def phase_guided():
     c = signed_in()
     for name in ("n01", "n03"):

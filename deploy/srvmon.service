@@ -21,6 +21,8 @@ Restart=always
 RestartSec=5
 TimeoutStopSec=20
 UMask=0077
+# Passwords pass through this process: no memory dump of it on disk.
+LimitCORE=0
 LimitNOFILE=8192
 # A runaway must hurt this service, not the main node. (Ignored before systemd 231.)
 MemoryMax=2G

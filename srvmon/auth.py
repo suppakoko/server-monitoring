@@ -428,6 +428,24 @@ class SessionStore(object):
             session.seen = now
             return session
 
+    def peek(self, sid, external=False):
+        """Like get(), for a terminal that only wants to know whether it may go on: it is no activity."""
+        with self._lock:
+            session = self._items.get(sid)
+            if session is None or session.external != external or self._expired(session, self.clock()):
+                return None
+            return session
+
+    def users(self):
+        """Names with a live session."""
+        now = self.clock()
+        with self._lock:
+            return {s.user for s in self._items.values() if not self._expired(s, now)}
+
+    def of(self, user):
+        with self._lock:
+            return [s for s in self._items.values() if s.user == user]
+
     def drop(self, sid):
         with self._lock:
             self._items.pop(sid, None)

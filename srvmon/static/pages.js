@@ -139,7 +139,7 @@ function serverSentence(n, inline) {
     n.state === 'up' && f.length > 0 && h('p', null, L('지금: ', 'Now: '), f.join(', ')),
     n.state === 'up' && s.problems.map((p) => h('div', { class: 'ptext' }, h('p', null, p.what(p)), h('p', null, h('b', null, L('할 일: ', 'What to do: ')), p.todo(isAdmin(), p).join(' ')), eventLines(p), canAct() && h('p', { class: 'actions' }, ackButton(p), closeButton(p)))),
     ['warn', 'bad'].includes(s.id) && !isAdmin() && contactLine(),
-    isAdmin() && h('p', { class: 'actions' }, !inline && button(L('전원 관리로 가기', 'Go to power'), () => goPower(n.name)), maintButtons([n])));
+    isAdmin() && h('p', { class: 'actions' }, !inline && button(L('전원 관리로 가기', 'Go to power'), () => goPower(n.name)), terminalLink(n), maintButtons([n])), isAdmin() && terminalHint([n]));
 }
 function serverBody(n) {
   if (n.state !== 'up') return [goneBody(n), historySection(n, true), n.system && n.system.os && technical(n)];
@@ -324,5 +324,5 @@ function problemCard(p) {
     h('p', null, p.what(p), p.shared && L(` 서버 ${p.row.nodes.length}대가 함께 쓰는 공간입니다.`, ` ${p.row.nodes.length} servers share it.`)),
     tr && h('p', null, h('b', null, tr.text)),
     h('p', { class: 'todo-title' }, L('할 일', 'What to do')), h('ol', { class: 'bullets' }, p.todo(admin, p).map((x) => h('li', null, x))), eventLines(p),
-    h('p', { class: 'actions' }, ackButton(p), closeButton(p), !p.shared && !p.check && !single() && button(L('이 서버 보기', 'Open this server'), () => go('problems', p.n.name)), admin && p.kind === 'off' && button(L('활동 기록 보기', 'Open the activity list'), () => go('history')), admin && power && button(L('전원 관리로 가기', 'Go to power'), () => goPower(p.n.name)), !p.shared && !p.check && maintButtons([p.n]), admin && p.kind === 'setup' && button(L('서버 추가로 가기', 'Go to Add a server'), () => go('add'))));
+    h('p', { class: 'actions' }, ackButton(p), closeButton(p), !p.shared && !p.check && !single() && button(L('이 서버 보기', 'Open this server'), () => go('problems', p.n.name)), admin && p.kind === 'off' && button(L('활동 기록 보기', 'Open the activity list'), () => go('history')), admin && power && button(L('전원 관리로 가기', 'Go to power'), () => goPower(p.n.name)), admin && power && terminalLink(p.n), !p.shared && !p.check && maintButtons([p.n]), admin && p.kind === 'setup' && button(L('서버 추가로 가기', 'Go to Add a server'), () => go('add'))));
 }

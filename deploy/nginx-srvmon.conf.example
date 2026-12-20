@@ -42,6 +42,32 @@ server {
     # Never for the outside, whatever srvmon itself would answer.
     location = /metrics { return 404; }
 
+    # The terminal in the browser needs a WebSocket, a connection that stays open. It is left out on purpose:
+    # whoever gets through here would have a command line of your servers. Without this block it does not work
+    # from outside, whatever srvmon.conf says. A VPN is the better way (docs/TERMINAL.ko.md). If it must be,
+    # remove the "#" here; srvmon also wants [terminal] external = yes, [proxy] read_only = no and a phone code.
+    # Only this one address may be upgraded, so keep it apart from "location /" below.
+    #location = /api/terminal/ws {
+    #    proxy_pass https://192.0.2.10:8443;
+    #    proxy_ssl_verify on;
+    #    proxy_ssl_trusted_certificate /etc/nginx/srvmon-cert.pem;
+    #    proxy_ssl_name localhost;
+    #    proxy_ssl_protocols TLSv1.2 TLSv1.3;
+    #    proxy_http_version 1.1;
+    #    proxy_set_header Upgrade $http_upgrade;
+    #    proxy_set_header Connection "upgrade";
+    #    proxy_set_header Host $host;
+    #    proxy_set_header X-Forwarded-For $remote_addr;
+    #    proxy_set_header X-Real-IP "";
+    #    proxy_set_header CF-Connecting-IP "";
+    #    proxy_set_header Forwarded "";
+    #    proxy_set_header Authorization "";
+    #    proxy_connect_timeout 10s;
+    #    # srvmon sends a sign of life every 20 seconds, so this ends only dead connections.
+    #    proxy_read_timeout 120s;
+    #    proxy_buffering off;
+    #}
+
     location / {
         limit_req zone=srvmon_post burst=10 nodelay;
         limit_req_status 429;

@@ -122,6 +122,11 @@ class Config(object):
         self.proxy_read_only = True
         # [metrics]
         self.metrics_token = ""           # empty = /metrics does not exist
+        # [terminal]
+        self.terminal_enabled = False
+        self.terminal_idle_minutes = 15   # without a key press
+        self.terminal_max_hours = 8
+        self.terminal_external = False    # also through the reverse proxy; needs read_only = no and a one-time code
         self.nodes = []
         self.checks = []                  # Check objects in the order of the file
 
@@ -163,8 +168,9 @@ _FIELDS = {
                "telegram_token": str, "telegram_chat": str},
     "proxy": {"trusted": list, "client_ip_header": CLIENT_IP_HEADERS, "public_host": list, "read_only": bool},
     "metrics": {"token": str},
+    "terminal": {"enabled": bool, "idle_minutes": int, "max_hours": int, "external": bool},
 }
-_PREFIXED = ("notify", "proxy", "metrics")      # [notify] link -> cfg.notify_link
+_PREFIXED = ("notify", "proxy", "metrics", "terminal")      # [notify] link -> cfg.notify_link
 _CHECK_KEYS = {"kind": ("http", "tcp", "ping"), "target": str, "label": str, "interval": int, "timeout": int,
                "expect_status": str, "verify_tls": bool, "cert_warn_days": "count"}
 _NODE_KEYS = {"address", "label", "group", "ssh_user", "ssh_port", "mac", "wol_broadcast",
@@ -235,10 +241,12 @@ def load(path):
                 name = "%s_%s" % (section, key) if section in _PREFIXED else key
                 setattr(cfg, name, _convert(section, key, _FIELDS[section][key], sec))
         elif section == "main":
-            _known_keys(section, sec, ("name", "label", "group", "address") + LIMITS)
+            _known_keys(section, sec, ("name", "label", "group", "address", "ssh_port") + LIMITS)
             main = Node(sec.get("name", main.name).strip(), role="main",
                         address=sec.get("address", "").strip() or "127.0.0.1",
                         label=sec.get("label", "").strip(), group=sec.get("group", "").strip())
+            if "ssh_port" in sec:
+                main.ssh_port = _convert(section, "ssh_port", int, sec)
             _set_limits(main, section, sec)
         elif section.startswith("node:"):
             _known_keys(section, sec, _NODE_KEYS)
@@ -403,6 +411,10 @@ def _validate(cfg):
         raise ConfigError("[server] contact: at most %d characters" % MAX_CONTACT)
     if not all(c.isprintable() for c in cfg.contact):
         raise ConfigError("[server] contact: one line of plain text only (no line breaks or control characters)")
+    if cfg.terminal_idle_minutes > 1440:
+        raise ConfigError("[terminal] idle_minutes: at most 1440")
+    if cfg.terminal_max_hours > 24:
+        raise ConfigError("[terminal] max_hours: at most 24")
     if len(set(c.name for c in cfg.checks)) != len(cfg.checks):
         raise ConfigError("two checks have the same name")
     seen = set()

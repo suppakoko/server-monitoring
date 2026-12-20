@@ -201,6 +201,34 @@ def _check_extras(cfg, rep):
                  "main node are not noticed early")
 
 
+def _check_terminal(cfg, rep):
+    import socket
+    from . import terminal
+    if not cfg.terminal_enabled:
+        return rep.line("OK", "terminal", "off")
+    if not terminal.ssh_program():
+        rep.line("FAIL", "terminal", "the ssh program is not installed (package openssh-clients or openssh-client)")
+    elif not terminal.own_host_keys():
+        rep.line("FAIL", "terminal", "this user cannot read %s, so nobody can sign in on the main node"
+                 % terminal.HOST_KEYS)
+    else:
+        rep.line("OK", "terminal", "on for administrators, who sign in on each server with their own account there. "
+                 "Closes after %d minute(s) without a key press" % cfg.terminal_idle_minutes)
+        try:
+            with socket.create_connection(("127.0.0.1", cfg.main.ssh_port), 5):
+                pass
+        except OSError:
+            rep.line("WARN", "terminal", "the SSH server of this main node does not answer on 127.0.0.1 port %d: see "
+                     "ssh_port in [main]" % cfg.main.ssh_port)
+    if cfg.terminal_external:
+        if not cfg.proxy_trusted or cfg.proxy_read_only or cfg.totp == "off":
+            rep.line("WARN", "terminal", "external = yes has no effect: it also needs [proxy] with read_only = no, and "
+                     "one-time codes (totp in [auth])")
+        else:
+            rep.line("WARN", "terminal", "open to the outside: whoever takes over an administrator's browser out there "
+                     "gets as far as the login of every server. external = no in [terminal] closes it")
+
+
 def _check_node(cfg, node):
     """(name, ssh, stop/power rights, switching on). Changes nothing on the node."""
     from . import power, remote
@@ -255,6 +283,7 @@ def check(path):
     _check_data(cfg, rep)
     _check_outside(cfg, rep)
     _check_extras(cfg, rep)
+    _check_terminal(cfg, rep)
     if any(n.bmc_address for n in cfg.nodes):
         from . import power
         tool = power.ipmitool_path()

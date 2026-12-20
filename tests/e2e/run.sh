@@ -54,6 +54,10 @@ ops() {
     docker exec "$MAIN" python3 /root/src/tests/e2e/ops.py "$@" 2>&1 | tee -a "$LOG"
     case ${PIPESTATUS[0]} in 0|3) ;; *) bad "ops $1 did not end normally" ;; esac
 }
+term() {
+    docker exec "$MAIN" python3 /root/src/tests/e2e/terminal.py "$@" 2>&1 | tee -a "$LOG"
+    case ${PIPESTATUS[0]} in 0|3) ;; *) bad "terminal $1 did not end normally" ;; esac
+}
 # until SECONDS COMMAND...: repeats the command until it succeeds
 until_ok() { local end=$(($(date +%s) + $1)); shift; until "$@"; do [ "$(date +%s)" -lt $end ] || return 1; sleep 2; done; }
 guided() { # SCENARIO [VALUE...]; as the admin alice, or as root for as_root
@@ -146,6 +150,10 @@ BROADCAST=$(m python3 -c 'import fcntl,socket,struct,os
 s=socket.socket(); name=[i[1] for i in socket.if_nameindex() if i[1]!="lo"][0]
 print(socket.inet_ntoa(fcntl.ioctl(s.fileno(),0x8919,struct.pack("256s",name.encode()))[20:24]))')
 keep() { ms 'cd / && sha256sum /etc/srvmon/srvmon.conf /etc/srvmon/tls/*.pem /var/lib/srvmon/.ssh/id_ed25519 /var/lib/srvmon/.ssh/known_hosts'; }
+kept() { # kept DESCRIPTION: nothing of keep() differs from $before
+    local now; now=$(keep)
+    if [ "$now" = "$before" ]; then ok "$1"; else bad "$1"; diff <(echo "$before") <(echo "$now") | sed 's/^/      /'; m tail -n 5 /var/lib/srvmon/.ssh/known_hosts | cut -c1-90 | sed 's/^/      /'; fi
+}
 sum() { m md5sum /etc/srvmon/srvmon.conf; }
 before=$(sum)
 check "answer no: node is not added" refused ms "echo no | $CTL add-node n01 $IP1"
@@ -212,12 +220,16 @@ ms 'cat > /usr/sbin/systemctl && chmod 755 /usr/sbin/systemctl' <<'EOF'
 case ${1:-} in poweroff|reboot|halt) echo "systemctl $*" >> /var/log/power.calls ;; *) exec /usr/bin/systemctl "$@" ;; esac
 EOF
 if ms '[ "$(PATH=/usr/sbin:/usr/bin command -v systemctl)" = /usr/sbin/systemctl ] && [ ! /usr/sbin -ef /usr/bin ]'; then
-    ms "sed -i 's/^allow_main_power = no/allow_main_power = yes/' /etc/srvmon/srvmon.conf; $CTL restart >/dev/null"
+    check "main-power on explains and asks" has "CANNOT BE UNDONE" m $CTL main-power on
+    check "... and has changed nothing" m grep -qx 'allow_main_power = no' /etc/srvmon/srvmon.conf
+    check "main-power on" has "Switched on" m $CTL main-power on --yes
+    check "doctor says so" has "can be switched off from the page" m $CTL doctor
     sleep 2
     api main_power
     sleep 5
     check "helper's sandbox lets systemd schedule it (stub)" m grep -qx 'systemctl poweroff' /var/log/power.calls
-    ms "sed -i 's/^allow_main_power = yes/allow_main_power = no/' /etc/srvmon/srvmon.conf; $CTL restart >/dev/null"
+    check "main-power off, in Korean" has "껐습니다" m $CTL --lang ko main-power off --yes
+    api main_power_off
 fi
 m rm -f /usr/sbin/systemctl
 
@@ -249,7 +261,7 @@ ms "sed -i 's/^interval = .*/interval = 10/' /etc/srvmon/srvmon.conf"       # th
 before=$(keep)
 guided declined "$IP1" "$IPM" "${IP1%.*}.250" "$FP"
 guided interrupted "$IP1"
-[ "$(keep)" = "$before" ] && ok "conf and known_hosts are unchanged by both" || bad "conf and known_hosts are unchanged by both"
+kept "conf and known_hosts are unchanged by both"
 guided failing "$IP1"
 check "n01 is registered, with its Korean description" ms 'grep -A3 "^\[node:n01\]" /etc/srvmon/srvmon.conf | grep -q "^label = 301호 서버"'
 check "the node itself is untouched" refused docker exec "$N1" id srvmon
@@ -283,6 +295,10 @@ ops checks
 guided new_check
 
 step "notifications"
+# n02 was down at the beginning, before it was prepared. The same problem again within ten minutes is held back
+# on purpose (a flapping server must not send a stream of messages), so this part starts with an empty list.
+ms 'systemctl stop srvmon; rm -f /var/lib/srvmon/events.db*; systemctl start srvmon'
+m $CTL health
 ops conf notify "smtp_host = n03.e2e" "smtp_port = 2525" "smtp_security = none" "mail_from = srvmon@example.org" \
     "mail_to = admin@example.org" "webhook_kind = generic" "webhook_url = http://n03.e2e:8080/hook/very-secret-part"
 m $CTL reload >/dev/null
@@ -372,6 +388,54 @@ m $CTL restart >/dev/null
 sleep 3
 ops outside "$IPP" "$IPM" "$IPM"
 
+step "terminal"
+# Here the main server has an SSH server too, on a port of its own.
+m ssh-keygen -A >/dev/null
+ms 'mkdir -p /run/sshd; sed -i "1iPort 2200" /etc/ssh/sshd_config; for u in t1 t2 t3 t4; do useradd -m -s /bin/bash -G '$ADMIN' $u; done
+    for u in t1 t2 t3 t4; do echo "$u:Admin-pw 1"; done | chpasswd'
+docker exec "$N2" sh -c 'id term >/dev/null 2>&1 || useradd -m -s /bin/bash term; echo "term:Term-pw 1" | chpasswd'
+term off
+check "terminal on without an SSH server here: says what is wrong" has "does not answer on 127.0.0.1" m $CTL terminal on --yes
+m $CTL terminal off --yes >/dev/null
+docker exec -d "$MAIN" /usr/sbin/sshd -D
+until_ok 10 ms 'ss -ltn | grep -q ":2200 "'
+term switch 2200
+term gentle
+# From here on people mistype passwords on purpose. What the guide says against being shut out for that:
+for c in "$MAIN" "$N2"; do
+    ip=$IPM; [ "$c" = "$N2" ] || ip=127.0.0.1
+    docker exec "$c" sh -c '/usr/sbin/sshd -T 2>/dev/null | grep -qi "^persourcepenaltyexemptlist" || exit 0
+        sed -i "1iPerSourcePenaltyExemptList $1" /etc/ssh/sshd_config; pkill -HUP -o -x sshd' sh "$ip"
+done
+sleep 2
+term use
+term cycles
+term limit
+ops conf terminal "idle_minutes = 1"
+m $CTL reload >/dev/null
+term idle
+ms 'sed -i "/^idle_minutes = 1$/d" /etc/srvmon/srvmon.conf'
+m $CTL reload >/dev/null
+term rights
+term stop
+term outside "$IPP" closed
+# Now the way it would be opened on purpose: the commented block of the nginx example, and the settings.
+ws=$(mktemp)
+docker exec "$PROXY" cat /etc/nginx/conf.d/default.conf | sed '/^    #location = .api.terminal.ws {/,/^    #}/s/^    #/    /' > "$ws"
+docker cp -q "$ws" "$PROXY:/etc/nginx/conf.d/default.conf"; rm -f "$ws"
+check "nginx accepts the example with the terminal block" docker exec "$PROXY" nginx -t
+docker exec "$PROXY" nginx -s reload 2>/dev/null
+ops conf terminal "external = yes"
+m $CTL reload >/dev/null
+term outside "$IPP" "still read only"
+ops conf proxy "read_only = no"
+m $CTL reload >/dev/null
+term outside "$IPP" open
+check "doctor mentions it" has "also open from outside" m $CTL doctor
+ms 'sed -i "/^external = yes$/d; /^read_only = no$/d" /etc/srvmon/srvmon.conf'
+m $CTL reload >/dev/null
+term private
+
 step "doctor, backup, restore"
 m $CTL doctor > /tmp/$RUN.doctor; rc=$?
 sed 's/^/      /' /tmp/$RUN.doctor; rm -f /tmp/$RUN.doctor
@@ -389,7 +453,7 @@ check "restore asks first" has "add --yes" m $CTL restore /root/b.tar.gz
 ms 'cp /root/src/LICENSE /root/not-a-backup.tar.gz'
 check "restore refuses another file" has "not made by srvmonctl backup" m $CTL restore /root/not-a-backup.tar.gz --yes
 check "restore" has "Restored and running" m $CTL restore /root/b.tar.gz --yes
-[ "$(keep)" = "$before" ] && ok "conf, certificate and keys are back" || bad "conf, certificate and keys are back"
+kept "conf, certificate and keys are back"
 [ "$(rows)" -ge "$old_rows" ] && [ "$old_rows" -gt 0 ] && ok "history is back ($old_rows minutes)" || bad "history is back"
 check "phone code is back" ms '[ "$(stat -c "%U %a" /etc/srvmon/totp/alice)" = "root 600" ]'
 check "data folder belongs to srvmon alone" ms '[ -z "$(find /var/lib/srvmon ! -user srvmon)" ] && [ "$(stat -c %a /var/lib/srvmon/.ssh/id_ed25519)" = 600 ]'
@@ -437,13 +501,13 @@ check "doctor reports an update that was cut off" has "was cut off" m $CTL docto
 m $CTL update /root/new --yes >/dev/null
 check "only three automatic backups are kept" ms '[ "$(ls /var/backups/srvmon/before-* | wc -l)" = 3 ]'
 check "both services run" m systemctl is-active srvmon srvmon-helper srvmon-smart.timer
-[ "$(keep)" = "$before" ] && ok "update and rollback left conf and keys alone" || bad "update and rollback left conf and keys alone"
+kept "update and rollback left conf and keys alone"
 check "stopped services are a problem for doctor" has "not running" ms "systemctl stop srvmon; $CTL doctor; systemctl start srvmon"
 m $CTL health
 api lockout
 before=$(keep)
 check "upgrade (run install.sh again)" has "keeping the existing /etc/srvmon/srvmon.conf" m /root/src/install.sh --yes
-[ "$(keep)" = "$before" ] && ok "conf, certificate and keys are unchanged" || bad "conf, certificate and keys are unchanged"
+kept "conf, certificate and keys are unchanged"
 check "a different --port on an upgrade is refused" refused m /root/src/install.sh --yes --port 9999
 ms "sed -i 's/^port = .*/port = 443/' /etc/srvmon/srvmon.conf"
 check "port 443 after running install.sh again" has "answer correctly" m /root/src/install.sh --yes
@@ -499,11 +563,36 @@ EOF
     check "update from 1.1 with the new srvmonctl" has "Updated: 1.1" m /root/src/deploy/srvmonctl update /root/src --yes
     [ "$(used)" = "$before_usage" ] && ok "this version shows the same use per person" || bad "this version shows the same use per person: $(used) instead of $before_usage"
     check "and install.sh once more" has "answer correctly" m /root/src/install.sh --yes
-    [ "$(keep)" = "$before" ] && ok "conf, certificate and keys of 1.1 are unchanged" || bad "conf, certificate and keys of 1.1 are unchanged"
+    kept "conf, certificate and keys of 1.1 are unchanged"
     [ "$(rows)" -ge "$old_rows" ] && [ "$old_rows" -gt 0 ] && ok "history of 1.1 is kept ($old_rows)" || bad "history of 1.1 is kept ($old_rows)"
     check "one permission file, the old one is gone" ms '[ "$(ls /etc/systemd/system/srvmon.service.d)" = permissions.conf ]'
     check "new timer runs, new folders exist" ms 'systemctl is-active srvmon-smart.timer && [ "$(stat -c "%U %a" /etc/srvmon/totp)" = "root 700" ]'
     check "doctor understands a 1.1 conf" has "server n02" m $CTL doctor
+    check "uninstall.sh --purge" m /opt/srvmon/uninstall.sh --purge --yes
+    check "nothing is left" untouched
+else
+    echo "commit $OLD is not in this copy of the repository: skipped"
+fi
+
+step "upgrade from 1.2"
+OLD=0ac92a0      # srvmon 1.2.0
+if git -C "$REPO" cat-file -e "$OLD^{commit}" 2>/dev/null; then
+    m rm -rf /root/old /var/backups/srvmon
+    git -C "$REPO" archive "$OLD" | docker exec -i "$MAIN" sh -c 'mkdir -p /root/old && tar -C /root/old -xf -'
+    check "install 1.2" m /root/old/install.sh --yes
+    ms "$CTL add-node n02 n02.e2e --yes" >/dev/null
+    sleep 20            # 1.2 with an old ssh adds the address of n02 to known_hosts by itself
+    before=$(keep)
+    # The backup of 1.2 stops, before anything is changed, if the service removes a temporary file at that very
+    # moment. Running the command again is what a person would do.
+    up12() { m $CTL update /root/src --yes > /tmp/$RUN.up 2>&1 || { grep -q "No such file" /tmp/$RUN.up && m $CTL update /root/src --yes >> /tmp/$RUN.up 2>&1; }
+        cat /tmp/$RUN.up; rm -f /tmp/$RUN.up; }
+    check "update with the command of 1.2 itself" has "Updated: 1.2" up12
+    kept "conf, certificate and keys of 1.2 are unchanged"
+    term off
+    check "a conf of 1.2 without [terminal]: terminal on" has "port 2200" m $CTL terminal on --yes
+    check "main-power on and off" ms "$CTL main-power on --yes && $CTL main-power off --yes"
+    check "doctor" has "on for administrators" m $CTL doctor
     check "uninstall.sh --purge" m /opt/srvmon/uninstall.sh --purge --yes
     check "nothing is left" untouched
 else

@@ -463,7 +463,7 @@ class RemoteTest(unittest.TestCase):
     def test_argv(self):
         argv = remote.ssh_argv(self.cfg, self.node)
         self.assertEqual(argv[-2:], ["--", "192.0.2.11"])
-        for opt in ("BatchMode=yes", "StrictHostKeyChecking=yes", "ControlMaster=auto",
+        for opt in ("BatchMode=yes", "StrictHostKeyChecking=yes", "CheckHostIP=no", "ControlMaster=auto",
                     "UserKnownHostsFile=/var/lib/srvmon/.ssh/known_hosts"):
             self.assertIn(opt, argv)
         self.assertIn("/var/lib/srvmon/.ssh/id_ed25519", argv)

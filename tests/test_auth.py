@@ -18,6 +18,7 @@ from srvmon import audit, auth, config, helper  # noqa: E402
 def make_cfg(folder):
     cfg = config.Config()
     cfg.data_dir = folder
+    cfg.helper_state = folder
     cfg.helper_socket = os.path.join(folder, "run", "helper.sock")
     cfg.service_user = "root"           # exists everywhere; our own uid is allowed as well
     cfg.nodes = [config.Node("main", role="main", address="127.0.0.1")]

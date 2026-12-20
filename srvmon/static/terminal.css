@@ -1,0 +1,19 @@
+/* The name of the server is the most important thing on this page: it stays large and in view, and the main server has its own colour. */
+.term-page { height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+#head { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 9px 18px; background: #174a86; color: #fff; }
+#head.main { background: #9a3412; } #head.plain { background: #3a4656; }
+#head h1 { font-size: 26px; line-height: 1.2; min-width: 0; } #head .role { border: 2px solid #fff; border-radius: 8px; padding: 1px 10px; font-weight: 700; }
+#head .who-at { min-width: 0; } #head .state { margin-left: auto; display: flex; align-items: center; gap: 8px; font-weight: 600; }
+#head .dot { width: 12px; height: 12px; border-radius: 50%; border: 2px solid #fff; } #head .dot.on { background: #7dffa0; } #head .dot.wait { background: #ffd75e; }
+#bar { flex: none; display: flex; flex-direction: column; } #bar .tools { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px; background: var(--card); border-bottom: 1px solid var(--line); align-items: center; }
+#bar .notice { border-radius: 0; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; } #bar .tools button { min-height: 34px; padding: 3px 12px; }
+#form { flex: 1; overflow-y: auto; width: 100%; max-width: 760px; } #form input { width: 100%; max-width: 340px; } #form form { display: flex; flex-direction: column; gap: 12px; } #form label { font-weight: 600; }
+#form .warn-main { border-left: 6px solid #9a3412; padding-left: 14px; }
+#box { flex: 1; min-height: 0; padding: 6px 4px 4px 8px; background: #fff; } #screen { width: 100%; height: 100%; overflow: hidden; } #box.dark { background: #10151c; } #box.over { opacity: .75; }
+#keys { flex: none; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; padding: 7px 8px; background: var(--card); border-top: 1px solid var(--line); } #keys button { min-width: 0; min-height: 44px; padding: 4px 6px; touch-action: manipulation; } #keys[hidden] { display: none; } #keys button[aria-pressed=true] { background: var(--accent); color: var(--on-accent); font-weight: 700; }
+.paste .odd { background: #b42318; color: #fff; border-radius: 4px; padding: 0 3px; font-weight: 700; }
+#form .hint { margin: 0; max-width: 60ch; } #form .hint:empty { display: none; }
+.paste { unicode-bidi: plaintext; font-family: var(--mono); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--bg); }
+:root .xterm .xterm-helper-textarea:focus { outline: 0; }
+@media (max-width: 700px) { #head { padding: 7px 12px; } #head h1 { font-size: 21px; } #head .who-at { font-size: 14px; } #bar .tools { flex-wrap: nowrap; overflow-x: auto; padding: 5px 8px; } #bar .tools button { flex: none; white-space: nowrap; min-height: 44px; } #box { padding: 4px 2px 2px 4px; } }
+@media (max-height: 480px) { #head h1 { font-size: 18px; } #head { padding: 4px 12px; } }

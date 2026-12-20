@@ -93,11 +93,23 @@ allow_main_power = no
 #   openssl rand -hex 24
 #token =
 
+[terminal]
+# A command line of the servers in the browser, for administrators. "srvmonctl terminal on" sets this for you.
+# Everybody signs in on the target with their own account and password there; srvmon adds no rights.
+#enabled = no
+# Closes after so many minutes without a key press, and after so many hours in any case
+#idle_minutes = 15
+#max_hours = 8
+# yes = also through the reverse proxy, if [proxy] read_only = no and a one-time code was used. Not advised.
+#external = no
+
 [main]
 # Name of this main node. Default: its host name.
 #name = main
 #label = Main node
 #group = main
+# Port of this machine's own SSH server, for the terminal
+#ssh_port = 22
 
 # One section per sub node. "srvmonctl add-node" writes these for you.
 #[node:n01]

@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<title>터미널</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="vendor/xterm/xterm.css">
+<link rel="stylesheet" href="terminal.css">
+<script src="i18n.js"></script>
+<script src="ui.js" defer></script>
+<script src="vendor/xterm/xterm.js" defer></script>
+<script src="vendor/xterm/addon-fit.js" defer></script>
+<script src="termguard.js" defer></script>
+<script src="terminal.js" defer></script>
+</head>
+<body class="term-page">
+<noscript>이 화면을 보려면 브라우저에서 JavaScript를 켜 주세요. / Please enable JavaScript.</noscript>
+<header id="head"></header>
+<div id="bar"></div>
+<main id="form"></main>
+<div id="box" hidden><div id="screen"></div></div>
+<div id="keys" hidden></div>
+<dialog id="modal" class="modal"></dialog>
+<div id="live" class="sr" aria-live="polite"></div>
+</body>
+</html>

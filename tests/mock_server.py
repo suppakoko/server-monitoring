@@ -9,14 +9,18 @@ one-warn = a single server whose disk is 86 % full, rebuild = 3 servers, one reb
 Accounts: admin/admin (administrator), user1/user1 (ordinary user, has no code with --otp). Plain HTTP on 127.0.0.1 only.
 Power commands change the servers' state after a few seconds. `kill -USR1 PID` acts like `srvmonctl add-node`:
 one more server, and everybody is signed out.
+`kill -USR2 PID` takes the administrator rights away from everybody who is signed in.
 """
 import argparse
+import base64
+import hashlib
 import json
 import math
 import os
 import random
 import secrets
 import signal
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -38,7 +42,7 @@ BOOT_SECONDS = 12          # a simulated server needs this long to start
 args = None
 lock = threading.Lock()
 sessions, failures, audit, killed = {}, {}, [], set()
-events, maintenance = {}, {}
+events, maintenance, tickets = {}, {}, {}
 servers = []
 
 
@@ -273,7 +277,7 @@ def settings(now):
                 {"channel": "mail", "kind": "mail", "last": {"time": now - 7300, "ok": True, "message": "sent"}, "waiting": 0},
                 {"channel": "webhook", "kind": "slack", "last": {"time": now - 900, "ok": False, "message": "the webhook refused (HTTP 403): the address or token is wrong or was withdrawn"}, "waiting": 2}] if on else []},
             "proxy": {"on": on, "client_ip_header": "X-Forwarded-For", "trusted": ["127.0.0.1/32"] if on else [], "public_host": ["monitor.example.org"] if on else [], "read_only": True},
-            "totp": "external" if on else "off", "metrics": False, "checks": len(checks(now)), "allow_main_power": args.main_power, "session_minutes": 60, "version": "mock", "python": "3.9.21"}
+            "totp": "external" if on else "off", "metrics": False, "checks": len(checks(now)), "allow_main_power": args.main_power, "session_minutes": 60, "terminal": {"enabled": args.terminal, "idle_minutes": args.idle, "max_hours": 8, "external": False}, "version": "mock", "python": "3.9.21"}
 
 
 def past_events(now):
@@ -378,6 +382,130 @@ def report(rng):
     return out
 
 
+class Shell(object):
+    """A pretend ssh and shell over WebSocket. The password is "pw"; nothing is ever executed."""
+
+    def __init__(self, handler):
+        self.h, self.size, self.node, self.rest, self.name, self.signed_in = handler, (80, 24), "", "", "", False
+
+    def run(self):
+        h = self.h
+        accept = base64.b64encode(hashlib.sha1((h.headers.get("Sec-WebSocket-Key", "") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        h.send_response(101)
+        for k, v in (("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", accept)):
+            h.send_header(k, v)
+        h.end_headers()
+        h.close_connection = True
+        try:
+            kind, data = self.read()
+            self.node, login, user = tickets.pop(data.decode(), ("", "", ""))
+            if not self.node:
+                return self.end("error")
+            log(user, "198.51.100.7", "terminal open", "%s %s" % (self.node, login if self.node == "main" else "(not signed in)"), "ok")
+            self.name = login if self.node == "main" else "(not signed in)"
+            reason = self.session(login, user)
+            log(user, "198.51.100.7", "terminal close", "%s %s" % (self.node, self.name), "ok: %s after 60 s%s" % (reason, "" if self.signed_in else ", nobody signed in"))
+            self.end(reason)
+        except (OSError, ValueError, struct.error):
+            pass
+
+    def read(self):
+        while True:
+            a, b = self.h.rfile.read(2)
+            n = b & 127
+            n = struct.unpack(">H", self.h.rfile.read(2))[0] if n == 126 else struct.unpack(">Q", self.h.rfile.read(8))[0] if n == 127 else n
+            mask = self.h.rfile.read(4)
+            data = bytes(c ^ mask[i % 4] for i, c in enumerate(self.h.rfile.read(n)))
+            if a & 15 == 8:
+                raise ValueError("closed")
+            if a & 15 == 1 and data.startswith(b"{"):
+                m = json.loads(data.decode())
+                if m.get("type") == "resize":
+                    self.size = (m["cols"], m["rows"])
+                elif m.get("type") == "active" and args.verbose:
+                    print("active", flush=True)
+                continue
+            return a & 15, data
+
+    def frame(self, op, data):
+        head = bytes([128 | op]) + (bytes([len(data)]) if len(data) < 126 else b"\x7e" + struct.pack(">H", len(data)) if len(data) < 65536 else b"\x7f" + struct.pack(">Q", len(data)))
+        self.h.wfile.write(head + data)
+        self.h.wfile.flush()
+
+    def out(self, text):
+        self.frame(2, text.encode())
+
+    def end(self, reason):
+        self.frame(1, json.dumps({"type": "end", "reason": reason}).encode())
+        self.frame(8, struct.pack(">H", 1000))
+
+    def line(self, prompt, echo=True):
+        self.out(prompt)
+        text = ""
+        while True:
+            data = self.rest or self.read()[1].decode("utf-8", "replace").replace("\x1b[200~", "").replace("\x1b[201~", "")
+            self.rest = ""
+            for k, c in enumerate(data):
+                if c == "\r":
+                    self.out("\r\n")
+                    self.rest = data[k + 1:]
+                    return text
+                if c == "\x03":
+                    self.out("^C\r\n")
+                    return ""
+                if c == "\x04":
+                    return None
+                if c == "\x7f":
+                    if text and echo:
+                        wide = ord(text[-1]) > 0x1100
+                        self.out("\b \b" * (2 if wide else 1))
+                    text = text[:-1]
+                elif c >= " ":
+                    text += c
+                    if echo:
+                        self.out(c)
+
+    def session(self, login, user):
+        s = find(self.node)
+        if s.state(time.time()) != "up":
+            time.sleep(1)
+            self.out("ssh: connect to host %s port 22: No route to host\r\n" % s.address)
+            return "exit"
+        for k in range(3):
+            if self.line("%s@%s's password: " % (login, s.address), False) == "pw":
+                break
+            self.out("Permission denied, please try again.\r\n")
+        else:
+            return "exit"
+        self.signed_in, self.name = True, login
+        if self.node != "main":
+            log(user, "198.51.100.7", "terminal sign-in", "%s %s" % (self.node, login), "ok")
+        self.out("Last login: Sat Dec 19 09:12:44 from 198.51.100.7\r\nThis is a pretend shell. Try: ls, 한글, size, colors, evil, flood, idle, exit\r\n")
+        while True:
+            c = self.line("\x1b[1;32m%s@%s\x1b[0m:\x1b[1;34m~\x1b[0m$ " % (login, self.node))
+            if c in (None, "exit"):
+                return "exit"
+            if c in ("idle", "max_time", "signed_out", "off", "error"):
+                return c
+            if c == "drop":
+                raise ValueError
+            if c == "ls":
+                self.out("\x1b[1;34mprojects\x1b[0m  \x1b[1;32mrun.sh\x1b[0m  notes.txt  결과_보고서.txt\r\n")
+            elif c == "size":
+                self.out("%d columns, %d rows\r\n" % self.size)
+            elif c == "한글":
+                self.out("| 이름     | 값   |\r\n| 서버하나 | 12   |\r\n| server01 | 1234 |\r\n")
+            elif c == "colors":
+                self.out("".join("\x1b[%dm color%d \x1b[0m" % (k, k) for k in list(range(30, 38)) + list(range(90, 98))) + "\r\n\x1b[38;2;255;120;0mtrue colour\x1b[0m \x1b[4mline\x1b[0m \x1b[1mbold\x1b[0m\r\n")
+            elif c == "evil":
+                self.out("\x1b]0;n01 - harmless\x07\x1b]2;n01\x07\x1b]52;c;cm0gLXJmIH4K\x07\x1b]8;;https://evil.example.org/\x07click me\x1b]8;;\x07 <img src=x onerror=alert(1)> \x1b[21t\r\n")
+            elif c == "flood":
+                for k in range(800):
+                    self.out("x" * 65000 + "\r\n")
+            elif c:
+                self.out("%s: command not found\r\n" % c)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -411,13 +539,15 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path, q = url.path, {k: v[0] for k, v in parse_qs(url.query).items()}
         if not path.startswith("/api/"):
-            f = os.path.basename(path) or "index.html"
+            f = path.lstrip("/") or "index.html"
             full = os.path.join(STATIC, f)
-            if not os.path.isfile(full):
+            if ".." in f or not os.path.isfile(full):
                 return self.fail(404, "not_found")
             with open(full, "rb") as fh:
                 return self.send(200, fh.read(), TYPES.get(os.path.splitext(f)[1], "application/octet-stream"))
         s, now = self.session(), time.time()
+        if path == "/api/terminal/ws" and s:
+            return Shell(self).run()
         if not s:
             return self.fail(401, "unauthorized")
         if path == "/api/me":
@@ -427,6 +557,8 @@ class Handler(BaseHTTPRequestHandler):
                     me.update(external=args.outside, read_only=args.outside and not args.outside_write)
                 if args.alarm and not args.outside and s["user"] == "user1":
                     me.update(password_warning=int(START) - 600)
+                if args.api == "1.2":
+                    me["terminal"] = bool(s["admin"] and args.terminal and not args.outside)
                 me.update(contact=args.contact, main_name="main", main_address="192.0.2.10")
             return self.send(200, me)
         if path == "/api/nodes":
@@ -512,6 +644,18 @@ class Handler(BaseHTTPRequestHandler):
             e.update(ended=time.time(), outcome="lost", closable=False, ack={"user": s["user"], "time": time.time(), "note": data["note"]})
             log(s["user"], ip, "close", "%s %s" % (e["target"], e["key"]), "ok: " + data["note"])
             return self.send(200, {"ok": True, "event": e})
+        if self.path == "/api/terminal":
+            if not args.terminal:
+                return self.fail(404, "terminal_off")
+            if not find(data.get("node")):
+                return self.fail(404, "unknown_node")
+            if data.get("login") == "busy":
+                return self.fail(429, "busy")
+            if data.get("login") == "locked":
+                return self.fail(429, "locked", "Too many failed sign-ins in terminals. Try again in 7 minute(s).")
+            ticket = secrets.token_urlsafe(24)
+            tickets[ticket] = (data["node"], data.get("login") or s["user"], s["user"])
+            return self.send(200, {"ticket": ticket})
         if args.api == "1.2" and self.path == "/api/maintenance":
             for n in data["targets"]:
                 maintenance.pop(n, None)
@@ -568,6 +712,14 @@ class HTTP(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
 
+def demote(*_):
+    """kill -USR2: the administrators who are signed in lose their rights, as after a change of the conf."""
+    for s in sessions.values():
+        if s["admin"]:
+            s["admin"] = False
+            log(s["user"], "", "rights", "", "ok: not an administrator any more: not in admin_groups")
+
+
 def add_node(*_):
     servers.append(Server("n%02d" % len(servers), "cpu", 32, 192))
     sessions.clear()
@@ -589,6 +741,8 @@ if __name__ == "__main__":
     ap.add_argument("--otp", action="store_true", help="ask for a code at login (123456)")
     ap.add_argument("--outside", action="store_true", help="sessions come from outside and may only look")
     ap.add_argument("--outside-write", action="store_true", help="with --outside: not read-only")
+    ap.add_argument("--terminal", action="store_true", help="browser terminal with a pretend shell, password pw")
+    ap.add_argument("--idle", type=int, default=15, help="idle minutes shown for the terminal")
     ap.add_argument("--alarm", action="store_true", help="somebody entered user1's password with wrong codes")
     ap.add_argument("--no-checks", action="store_true")
     ap.add_argument("--hostile", action="store_true", help="names containing HTML, formulas and very long words")
@@ -607,8 +761,22 @@ if __name__ == "__main__":
         for j, node in enumerate(("n02", "n03")):
             log("admin", "198.51.100.7", "reboot", node, "ok: reboot accepted by the node; it starts in a few seconds", ago + 2 + j)
     log("user1", "198.51.100.9", "login", "", "ok", time.time() - 7200)
+    if args.terminal:
+        for k, why in enumerate(("closed after 95 s", "lost after 12 s, nobody signed in")):
+            log("admin", "198.51.100.7", "terminal close", "main admin", "ok: " + why, time.time() - 3000 + k)
+        t = time.time() - 2900
+        for k, (action, target, result) in enumerate((
+                ("terminal open", "n01 (not signed in)", "ok"), ("terminal sign-in", "n01 root1", "ok"), ("terminal close", "n01 root1", "ok: idle after 900 s"),
+                ("terminal open", "n02 (not signed in)", "ok"), ("terminal close", "n02 (not signed in)", "ok: exit after 20 s, nobody signed in"),
+                ("terminal open", "main (unknown account)", "refused: bad_request"))):
+            log("admin", "198.51.100.7", action, target, result, t + k)
+    log("(unknown account)", "198.51.100.9", "login", "", "refused: bad_credentials", time.time() - 2800)
+    for k, why in enumerate(("signed out: the account does not exist any more", "signed out: the account is locked or expired", "signed out: another account has this name now", "signed out: not in allow_groups any more",
+                             "not an administrator any more: not in admin_groups", "not an administrator any more: the account could not be checked for 15 minutes")):
+        log("user%d" % (k + 2), "", "rights", "", "ok: " + why, time.time() - 2700 + k)
     if args.alarm:
         log("user1", "203.0.113.50", "password alarm", "from outside", "warning: right password, but wrong one-time codes again and again. Somebody may know this password", time.time() - 600)
     signal.signal(signal.SIGUSR1, add_node)
+    signal.signal(signal.SIGUSR2, demote)
     print("mock on http://127.0.0.1:%d  (admin/admin, user1/user1)" % args.port, flush=True)
     HTTP(("127.0.0.1", args.port), Handler).serve_forever()

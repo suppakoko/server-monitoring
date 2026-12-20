@@ -1,12 +1,12 @@
 # srvmon — 여러 대의 서버를 웹에서 보고, 켜고 끄는 프로그램
 
-[English](README.en.md) · [서버 추가 안내](docs/ADD_SERVER.ko.md) · [밖에서 보기](docs/REMOTE_ACCESS.ko.md) · [관리하기](docs/MAINTENANCE.ko.md) · [바뀐 점](CHANGELOG.md) · [자세한 설치 설명서](docs/INSTALL.ko.md) · [내부 구조(영문)](docs/ARCHITECTURE.md)
+[English](README.en.md) · [서버 추가 안내](docs/ADD_SERVER.ko.md) · [밖에서 보기](docs/REMOTE_ACCESS.ko.md) · [관리하기](docs/MAINTENANCE.ko.md) · [웹 터미널](docs/TERMINAL.ko.md) · [바뀐 점](CHANGELOG.md) · [자세한 설치 설명서](docs/INSTALL.ko.md) · [내부 구조(영문)](docs/ARCHITECTURE.md)
 
 연구실 서버처럼 **메인노드 1대와 그 아래 묶인 서버 여러 대**를 웹 화면 하나로 관리합니다.
 
 - 브라우저로 메인노드 주소에 들어가 **메인노드의 Linux 계정과 비밀번호**로 로그인합니다. 회원 가입은 없습니다.
 - CPU·메모리·네트워크·디스크·GPU·온도·RAID·실행 중인 프로그램을 봅니다. 지난 기록은 90일 보관합니다(바꿀 수 있음).
-- 관리자는 서버를 **켜기·종료·재시작**하고, 멈춘 프로그램을 끝낼 수 있습니다.
+- 관리자는 서버를 **켜기·종료·재시작**하고, 멈춘 프로그램을 끝낼 수 있습니다. 원하면 브라우저에서 바로 [터미널(명령 창)](docs/TERMINAL.ko.md)도 엽니다(처음에는 꺼져 있음).
 - 서버가 멈추거나 디스크가 차면 **메일, Slack, Teams, Discord, 텔레그램**으로 알려 줍니다. 같은 문제는 묶어서 보내고, 해결되면 해결됐다고 알립니다. 작업 중인 서버는 "점검 중"으로 표시해 알림을 멈출 수 있습니다.
 - 서버 말고도 **웹 페이지, 포트, 네트워크 장비**가 살아 있는지 점검합니다. 웹 인증서 기간이 끝나 가면 미리 알립니다.
 - 디스크의 고장 징후(SMART)를 읽고, 지금 속도라면 며칠 뒤에 저장 공간이 차는지 계산합니다.
@@ -113,7 +113,7 @@ WOL은 답장이 없는 방식입니다. 화면에 "보냈음"이라고 나와�
 
 이미 추가한 노드에 나중에 붙이려면 `/etc/srvmon/srvmon.conf`의 `[node:n01]` 아래에 `mac`이나 `bmc_address`·`bmc_user`·`bmc_password`를 적고 `sudo /usr/local/bin/srvmonctl reload`를 실행합니다.
 
-**메인노드 자신**의 종료·재시작은 기본으로 막혀 있습니다. 메인노드가 꺼지면 이 화면도 사라져 다시 켤 수 없기 때문입니다. 꼭 필요하면 설정에서 `allow_main_power = yes`로 바꿉니다. 그래도 켜기와 강제 끄기는 되지 않습니다.
+**메인노드 자신**의 종료·재시작은 기본으로 막혀 있습니다. 메인노드가 꺼지면 이 화면도 사라져 다시 켤 수 없기 때문입니다. 꼭 필요하면 `sudo /usr/local/bin/srvmonctl main-power on`으로 허용합니다([먼저 읽을 것](docs/TERMINAL.ko.md#메인-서버-전원)). 그래도 켜기와 강제 끄기는 되지 않습니다.
 
 ## 4. 보안은 어떻게 되어 있나
 
@@ -123,6 +123,7 @@ WOL은 답장이 없는 방식입니다. 화면에 "보냈음"이라고 나와�
 - 로그인, 전원 조작, 프로그램 끝내기는 누가 언제 했는지 남습니다(화면의 "활동 기록").
 - 로그인한 사람은 관리자가 아니어도 **모든 노드의 프로그램 목록과 사용자 이름**을 볼 수 있습니다. 곤란하면 `allow_groups`로 좁히세요.
 - IPMI 비밀번호는 `/etc/srvmon/srvmon.conf`에 그대로 적힙니다(root와 srvmon만 읽을 수 있음). 다른 곳에서 쓰는 비밀번호를 넣지 마세요.
+- 웹 터미널은 처음에 꺼져 있습니다. 켜도 관리자만 열 수 있고, 그 서버의 계정과 비밀번호로 다시 로그인해야 하며, srvmon의 열쇠는 쓰지 않습니다. 열고 닫은 기록은 남기고 입력한 내용은 남기지 않습니다.
 - 메인노드를 빼앗기면 하부 노드를 끌 수 있는 열쇠도 넘어갑니다. **인터넷에 직접 공개하지 말고** 내부망이나 VPN 안에서 쓰세요.
 
 ### LDAP·SSSD 등 중앙 계정을 쓰는 경우
@@ -162,6 +163,8 @@ sudo journalctl -u srvmon -u srvmon-helper -n 50
 | 알림 켜기 | `/etc/srvmon/srvmon.conf`의 `[notify]`를 채우고(줄마다 설명 있음) `sudo /usr/local/bin/srvmonctl reload` |
 | 알림이 오는지 시험 | `sudo /usr/local/bin/srvmonctl notify-test` |
 | 웹 페이지·포트·장비 점검 추가 | `sudo /usr/local/bin/srvmonctl add-check` (하나씩 물어봄) |
+| 웹 터미널 켜기 / 끄기 | `sudo /usr/local/bin/srvmonctl terminal on` / `terminal off` |
+| 메인 서버 종료·재시작 허용 / 막기 | `sudo /usr/local/bin/srvmonctl main-power on` / `main-power off` |
 | 백업 / 되돌리기 | `sudo /usr/local/bin/srvmonctl backup` / `... restore 파일` |
 | 업데이트 | `sudo /usr/local/bin/srvmonctl update --pull` (잘못되면 이전 버전으로 스스로 되돌림) |
 | 삭제(설정과 기록은 남김) | `sudo /opt/srvmon/uninstall.sh` |
@@ -173,7 +176,7 @@ sudo journalctl -u srvmon -u srvmon-helper -n 50
 
 ## 7. 어디서 시험했나
 
-`tests/e2e/run.sh`가 컨테이너(가상으로 나눈 작은 Linux) 3대로 설치, 로그인, 모니터링, 전원 명령 전달, 노드 장애와 알림, 프록시를 통한 외부 접속, 백업과 되돌리기, 1.1에서 업데이트, 실패한 업데이트 되돌리기, 삭제까지 자동으로 확인합니다.
+`tests/e2e/run.sh`가 컨테이너(가상으로 나눈 작은 Linux) 3대로 설치, 로그인, 모니터링, 전원 명령 전달, 노드 장애와 알림, 프록시를 통한 외부 접속, 웹 터미널, 백업과 되돌리기, 1.1과 1.2에서 업데이트, 실패한 업데이트 되돌리기, 삭제까지 자동으로 확인합니다.
 
 | 운영체제 | 메인노드 | 하부 노드 |
 |---|---|---|
@@ -195,7 +198,8 @@ sudo journalctl -u srvmon -u srvmon-helper -n 50
 | 작업 목록(Slurm, PBS) | 보기만 |
 | 작업 제출·취소 | **없음** |
 | 사용자·그룹 관리 | **없음** (Linux 명령 사용) |
-| 웹 터미널, VNC(원격 화면), 파일 탐색기 | **없음** (SSH 사용) |
+| 웹 터미널(관리자만) | 있음 (처음에는 꺼져 있음) |
+| VNC(원격 화면), 파일 탐색기 | **없음** |
 | 계산 프로그램(솔버)·라이선스 관리 | **없음** |
 | 방화벽 설정 | **없음** |
 | 문자(SMS) 알림 | **없음** |

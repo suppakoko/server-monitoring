@@ -1,14 +1,16 @@
 """Privileged helper (root). The only part of srvmon that runs as root.
 
-It answers five fixed requests on a Unix socket, one JSON line per connection:
+It answers six fixed requests on a Unix socket, one JSON line per connection:
   {"op":"auth","user":U,"password":P,"known":bool,"otp":C,"external":bool,"require_otp":bool}
                                                  -> {"ok",bool,"user","uid","groups"}
   {"op":"action","action":"shutdown"|"reboot"}   -> {"ok",bool,"message"}
   {"op":"kill","pid":N,"start":TICKS,"signal":S} -> {"ok",bool,"message"}
   {"op":"password_day","user":U}                 -> {"ok",true,"day":days since 1970 of the last change|null}
+  {"op":"account","user":U}                      -> {"ok",true,"open":bool}: may this account still sign in?
+                                                    Only for who signed in here lately, else "not_signed_in"
   {"op":"ping"}                                  -> {"ok",true}
 A refusal carries "error": denied | otp_required | otp_not_set_up | busy | throttled | bad_request |
-forbidden | unavailable.
+forbidden | unavailable | not_signed_in.
 
 The web process is treated as possibly compromised: every value is checked again here, nothing
 from a request ever becomes part of a command line, and policy comes from this process's own read
@@ -39,10 +41,13 @@ MAX_PASSWORD = 1024
 READ_TIMEOUT = 5.0
 PAM_TIMEOUT = 25.0
 DENY_SECONDS = 2.6      # pam_unix itself waits 1.5 to 2.5 s after a wrong password
-MAX_CONNECTIONS = 64     # more than all lanes with their queues, so kill, power and ping always fit
+MAX_CONNECTIONS = 72     # more than all lanes with their queues, so kill, power and ping always fit
 # (through the reverse proxy, known) -> passwords judged at once, requests waiting
 LANES = {(False, False): (6, 14), (False, True): (3, 8), (True, False): (4, 10), (True, True): (3, 6)}
 LANE_WAIT = 10.0
+ACCOUNT_LANE = (2, 8)
+REMEMBER_HOURS = 12     # how long "account" answers after a sign-in: as long as a session can live
+MAX_REMEMBERED = 2000
 OTP_FREE = 5            # wrong codes in a row before pauses begin: 1, 2, 4 ... minutes, per account and lane
 OTP_PAUSE = {False: 3600, True: 86400}      # longest pause inside, outside (then about one guess a day)
 OTP_ALARM = 3           # so many wrong codes in a row: whoever enters them knows the password
@@ -61,6 +66,7 @@ def log(text):
 PAM_SUCCESS, PAM_BUF_ERR, PAM_CONV_ERR = 0, 5, 19
 PAM_PROMPT_ECHO_OFF, PAM_PROMPT_ECHO_ON, PAM_ERROR_MSG, PAM_TEXT_INFO = 1, 2, 3, 4
 PAM_DISALLOW_NULL_AUTHTOK = 0x1
+PAM_CLOSED = (6, 7, 12, 13, 27)     # permission denied, auth error, password must change, account or password expired
 
 
 class _Message(ctypes.Structure):
@@ -81,6 +87,7 @@ class _Conv(ctypes.Structure):
 
 def pam_check(service, user, password):
     """Return (ok, stage, pam_code). Both authenticate and acct_mgmt must succeed.
+    password None: only acct_mgmt. Do not do that where pam_faillock takes part, see counts_failures().
 
     acct_mgmt is what refuses expired and locked accounts, so it is never optional.
     """
@@ -100,7 +107,7 @@ def pam_check(service, user, password):
         func.restype = ctypes.c_int
         func.argtypes = [ctypes.c_void_p, ctypes.c_int]
 
-    user_b, password_b = user.encode("utf-8"), password.encode("utf-8")
+    user_b, password_b = user.encode("utf-8"), (password or "").encode("utf-8")
     if b"\0" in user_b or b"\0" in password_b:
         return False, "input", -1
 
@@ -137,7 +144,7 @@ def pam_check(service, user, password):
     if code != PAM_SUCCESS:
         return False, "start", code
     stage = "authenticate"
-    code = pam.pam_authenticate(handle, PAM_DISALLOW_NULL_AUTHTOK)
+    code = PAM_SUCCESS if password is None else pam.pam_authenticate(handle, PAM_DISALLOW_NULL_AUTHTOK)
     if code == PAM_SUCCESS:
         stage = "account"
         code = pam.pam_acct_mgmt(handle, PAM_DISALLOW_NULL_AUTHTOK)
@@ -178,20 +185,68 @@ def _pam_child():
 
 
 SHADOW = "/etc/shadow"
+PAM_FOLDER = "/etc/pam.d"
+
+
+def shadow_entry(user):
+    """The fields of this account in /etc/shadow, or None (an account from LDAP). OSError if unreadable.
+    Read directly: Python 3.13 has no spwd module any more."""
+    with open(SHADOW, "rb") as f:
+        for line in f:
+            fields = line.rstrip(b"\n").split(b":")
+            if fields[0] == user.encode("utf-8"):
+                return fields + [b""] * (9 - len(fields))
+    return None
 
 
 def password_day(user):
-    """Day of the last password change as in /etc/shadow, or None (unknown, or an account from LDAP).
-    Read directly: Python 3.13 has no spwd module any more."""
+    """Day of the last password change as in /etc/shadow, or None (unknown, or an account from LDAP)."""
     try:
-        with open(SHADOW, "rb") as f:
-            for line in f:
-                fields = line.rstrip(b"\n").split(b":")
-                if fields[0] == user.encode("utf-8") and len(fields) > 2 and fields[2].isdigit():
-                    return int(fields[2])
+        fields = shadow_entry(user)
     except (OSError, UnicodeError):
-        pass
-    return None
+        return None
+    return int(fields[2]) if fields and fields[2].isdigit() else None
+
+
+def password_locked(fields):
+    return fields[1][:1] in (b"!", b"*")
+
+
+def shadow_open(fields, locked_before, today):
+    """False if pam_unix would refuse this account now. The lock (usermod -L, passwd -l) is looked at here,
+    because PAM's account step does not see it. It says nothing about who could sign in in spite of it
+    (locked_before: local accounts with a Kerberos or LDAP password)."""
+    def number(i):
+        return int(fields[i]) if fields[i].isdigit() else None
+
+    changed, longest, expires = number(2), number(4), number(7)
+    if expires is not None and today >= expires:
+        return False
+    if locked_before:
+        return True
+    if password_locked(fields) or changed == 0:
+        return False
+    return changed is None or longest is None or today - changed <= longest
+
+
+def counts_failures(service, seen=()):
+    """Does this PAM service use pam_faillock or pam_tally? Their account step sets the count of failed
+    sign-ins back to zero on some systems (seen on RHEL 8). Asking every minute would switch the protection
+    against guessing off. True also if that cannot be told."""
+    if len(seen) > 20:
+        return True
+    try:
+        with open(os.path.join(PAM_FOLDER, service), encoding="utf-8", errors="replace") as f:
+            lines = [line.partition("#")[0].split() for line in f.read().replace("\\\n", " ").split("\n")]
+    except OSError:
+        return True
+    for words in lines:
+        if any(w.rpartition("/")[2].startswith(("pam_faillock", "pam_tally")) for w in words):
+            return True
+        if len(words) > 1 and (words[0] == "@include" or words[1] in ("include", "substack")) \
+                and words[-1] not in seen and counts_failures(words[-1], tuple(seen) + (service,)):
+            return True
+    return False
 
 
 class AuthUnavailable(Exception):
@@ -394,6 +449,9 @@ class Helper(object):
         self.lanes = {name: Lane(*size) for name, size in LANES.items()}
         self.connections = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self.deny_seconds = DENY_SECONDS
+        self.account_lane = Lane(*ACCOUNT_LANE)
+        self.seen_lock = threading.Lock()
+        self.seen = self.load_seen()        # user -> [time of the last sign-in, was its password locked then]
         self.sock = None
         self._stop = threading.Event()
 
@@ -412,9 +470,84 @@ class Helper(object):
             if not isinstance(user, str) or not _USER_RE.match(user):
                 return {"ok": False, "error": "bad_request", "message": "invalid user"}
             return {"ok": True, "day": password_day(user)}
+        if op == "account":
+            return self.op_account(req)
         if op == "ping":
             return {"ok": True}
         return {"ok": False, "error": "bad_request", "message": "unknown request"}
+
+    # -- is the account still good?
+
+    def seen_path(self):
+        return os.path.join(self.cfg.helper_state, "signed-in.json")
+
+    def load_seen(self):
+        """Kept in a file, so that a restart of this service does not make every session doubtful."""
+        try:
+            with open(self.seen_path(), encoding="utf-8") as f:
+                return {u: [float(t), bool(locked)] for u, (t, locked) in json.load(f).items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+
+    def remember(self, user):
+        """Somebody has signed in: "account" may answer about this name for a while."""
+        try:
+            fields = shadow_entry(user)
+        except (OSError, UnicodeError):
+            fields = None
+        now = time.time()
+        with self.seen_lock:
+            self.seen[user] = [now, bool(fields and password_locked(fields))]
+            for name in [u for u, (t, _) in self.seen.items() if now - t > self.memory()]:
+                del self.seen[name]
+            while len(self.seen) > MAX_REMEMBERED:
+                del self.seen[min(self.seen, key=lambda u: self.seen[u][0])]
+            data = json.dumps(self.seen).encode("ascii")
+            if not os.path.isdir(self.cfg.helper_state):
+                return
+            try:
+                from srvmon import auth
+                auth.replace_file(self.seen_path(), data)
+            except OSError as e:
+                log("cannot write %s: %s" % (self.seen_path(), e.strerror))
+
+    def memory(self):
+        return max(REMEMBER_HOURS * 3600, self.cfg.session_minutes * 60) + 600
+
+    def op_account(self, req):
+        """May it still sign in? The web process learns this only about people who have just signed in through
+        it. All other names get one and the same answer, whether they exist or not."""
+        user = req.get("user")
+        if not isinstance(user, str) or not _USER_RE.match(user):
+            return {"ok": False, "error": "bad_request", "message": "invalid user"}
+        with self.seen_lock:
+            when, locked_before = self.seen.get(user, (0, False))
+        if time.time() - when > self.memory():
+            return {"ok": False, "error": "not_signed_in", "message": "nobody with this name has signed in lately"}
+        unavailable = {"ok": False, "error": "unavailable", "message": "the account cannot be checked now"}
+        try:
+            fields = shadow_entry(user)
+        except OSError:
+            return unavailable
+        if fields:
+            return {"ok": True, "open": shadow_open(fields, locked_before, int(time.time() // 86400))}
+        service = self.cfg.pam_service
+        if counts_failures(service):
+            return {"ok": True, "open": True}           # whether the account still exists shows elsewhere
+        if not self.account_lane.enter(LANE_WAIT):
+            return {"ok": False, "error": "busy", "message": "too many requests at the same time"}
+        try:
+            res = self.authenticator(service, user, None)
+        except AuthUnavailable as e:
+            log("account check unavailable: %s" % e)
+            return unavailable
+        finally:
+            self.account_lane.leave()
+        if res.get("ok"):
+            return {"ok": True, "open": True}
+        if res.get("stage") == "account" and res.get("code") in PAM_CLOSED:
+            return {"ok": True, "open": False}
+        return unavailable                              # LDAP is down, for example: no reason to throw anybody out
 
     def op_auth(self, req):
         # Both are only the web process's word. A lie gains the other lanes, not more than that.
@@ -475,6 +608,7 @@ class Helper(object):
             if refusal:
                 return refusal
         self.user_budget.give_back((lane, user))
+        self.remember(name)
         return {"ok": True, "user": name, "uid": res["uid"], "groups": res["groups"]}
 
     def check_otp(self, lane, user, code):
